@@ -7,6 +7,9 @@ import { githubSlug } from './github-slug.mjs'
 
 const contentRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
+/** Adresse publique du site (GitHub Pages), pour les liens absolus des balises de partage. */
+const SITE_URL = 'https://openbastion.github.io'
+
 /** Libellés de navigation, un par dossier de la documentation. */
 const SECTIONS = [
   { dir: 'architecture', label: 'Architecture', collapsed: false },
@@ -111,12 +114,33 @@ export default withMermaid(
     description:
       'Documentation du PAM open source OpenBastion : accès à privilèges proxifiés, enregistrés et audités.',
     cleanUrls: true,
+    // Titre, description et adresse de chaque page pour les aperçus de liens partagés.
+    transformHead({ pageData, title, description }) {
+      const route = pageData.relativePath.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '')
+      return [
+        ['meta', { property: 'og:title', content: title }],
+        ['meta', { property: 'og:description', content: description }],
+        ['meta', { property: 'og:url', content: `${SITE_URL}/${route}` }],
+      ]
+    },
     // Ancres au format GitHub, celui des liens écrits dans le dépôt amont.
     markdown: { anchor: { slugify: githubSlug } },
     lastUpdated: true,
     head: [
-      ['meta', { name: 'theme-color', content: '#0f766e' }],
+      // Symbole du produit (bouclier coché, tuile d'accent) : voir DESIGN.md.
+      ['meta', { name: 'theme-color', content: '#0b5ed7' }],
+      ['link', { rel: 'icon', href: '/favicon.ico', sizes: '48x48' }],
       ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
+      ['link', { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' }],
+      ['link', { rel: 'manifest', href: '/site.webmanifest' }],
+      ['meta', { property: 'og:type', content: 'website' }],
+      ['meta', { property: 'og:site_name', content: 'OpenBastion' }],
+      ['meta', { property: 'og:locale', content: 'fr_FR' }],
+      ['meta', { property: 'og:image', content: `${SITE_URL}/brand/og-image.png` }],
+      ['meta', { property: 'og:image:width', content: '1200' }],
+      ['meta', { property: 'og:image:height', content: '630' }],
+      ['meta', { property: 'og:image:alt', content: 'OpenBastion — accès à privilèges, proxifiés et audités' }],
+      ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ],
     vite: {
       server: { allowedHosts: previewHosts() },
@@ -125,6 +149,11 @@ export default withMermaid(
       optimizeDeps: { include: ['mermaid', 'fastdom'] },
     },
     themeConfig: {
+      logo: {
+        light: '/brand/openbastion-symbol.svg',
+        dark: '/brand/openbastion-symbol-dark.svg',
+        alt: '',
+      },
       nav: [
         { text: 'Documentation', link: '/documentation' },
         { text: 'Architecture', link: '/architecture/' },

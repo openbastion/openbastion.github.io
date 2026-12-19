@@ -2,7 +2,7 @@
 
 ## Ce que contient ce dépôt
 
-Site de documentation statique (VitePress, français). Le contenu de `docs/` est **copié** depuis le dépôt `openbastion/openbastion` ; seuls `docs/index.md`, `docs/public/` et `docs/.vitepress/` sont écrits ici. Ne pas corriger une page copiée sur place sans reporter la correction en amont : la prochaine synchronisation l'écraserait.
+Site de documentation statique (VitePress, français). Le contenu de `docs/` est **copié** depuis le dépôt `openbastion/openbastion` ; seuls `docs/index.md`, `docs/public/` et `docs/.vitepress/` sont écrits ici (avec `DESIGN.md` à la racine). Ne pas corriger une page copiée sur place sans reporter la correction en amont : la prochaine synchronisation l'écraserait.
 
 ## Lancer et vérifier
 
@@ -35,6 +35,14 @@ Le job `deploiement` de `.github/workflows/docs.yml` construit le site et le pub
 - La navigation latérale est générée depuis les dossiers de `docs/` et le premier titre de niveau 1 de chaque page : une page ajoutée apparaît sans retoucher `config.mts`, un sous-dossier y figure par son `index.md`. Un **nouveau dossier de premier niveau** (comme `ui/`) doit en revanche être ajouté à `SECTIONS` dans `config.mts`, sinon ses pages n'ont pas d'entrée dans la barre latérale.
 - Ancres : les pages amont sont écrites pour GitHub et leurs liens `#ancre` suivent la règle de GitHub (`6. Sessions : cycle` → `#6-sessions--cycle`, accents gardés). La règle par défaut de VitePress diffère (accents retirés, tirets fusionnés, `_` devant un chiffre initial) et cassait ces liens sans faire échouer la construction, qui ne vérifie pas les fragments. `config.mts` passe donc `githubSlug` (`docs/.vitepress/github-slug.mjs`) à `markdown.anchor.slugify`, et le contrôle de liens l'importe : ne pas les désolidariser.
 - Un lien Markdown vers un dossier (`[images/](images)`) fonctionne sur GitHub, mais casse la construction VitePress si le dossier n'a pas d'`index.md` : le pointer vers le dossier sur GitHub.
+
+## Charte, logo et animations
+
+`DESIGN.md` (racine) décrit la charte du site : celle du produit, « OpenBastion Infrastructure » (ADR-0073, ADR-0075, ADR-0194 ; tokens canoniques dans `web/packages/design-tokens/foundation.css` du dépôt amont). `docs/.vitepress/theme/custom.css` porte les tokens `--ob-*` (clair dans `:root`, sombre dans `.dark`) et les affecte aux variables `--vp-*` : pas de couleur littérale ailleurs. Une couleur de la charte qui change en amont se reporte dans ces deux fichiers.
+
+- Logo : le symbole du produit (`web/packages/ui/src/shell/AppBrandMark.tsx`, bouclier coché au trait sur tuile d'accent), décliné dans `docs/public/brand/` ; favicon, icônes d'application et `site.webmanifest` dans `docs/public/`. Le logotype est « OpenBastion » en Inter 650 converti en tracés. Les images `docs/public/brand/usage/*.webp` et `og-image.png` (aperçu de lien, référencé en URL absolue `https://openbastion.github.io/brand/og-image.png`) sont des rendus : leurs textes reprennent des faits du dépôt (adresse du site, aide réelle de `openbastion-cli`, licence AGPL-3.0-only) et doivent être refaits s'ils changent.
+- Animations : `docs/.vitepress/theme/HeroMark.vue` (illustration du héros) et les règles « Page d'accueil » de `custom.css`. Apparitions au défilement en CSS seul (`animation-timeline: view()` sous `@supports`) : sans prise en charge, le contenu est affiché tel quel. `prefers-reduced-motion: reduce` coupe tout ; le vérifier avec `reducedMotion: 'reduce'` dans Playwright.
+- IBM Plex Mono est servie depuis `docs/.vitepress/theme/fonts/` (OFL, licence jointe) ; Inter vient de VitePress. Aucune police ni ressource tierce chargée à l'exécution.
 
 ## Aperçu Base44 (sandbox)
 
