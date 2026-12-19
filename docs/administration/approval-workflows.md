@@ -20,6 +20,7 @@ Quand le recorder est en panne et qu'un incident ne peut pas attendre, une sessi
 | SSH Proxy | `BREAKGLASS_ENABLED=true` | Autorise ce proxy à honorer une dérogation. Ignoré (avec un avertissement) hors `RECORDING_POLICY=required`. |
 | Session Broker | `BREAKGLASS_APPROVAL` | `required` (**défaut**) : une demande break-glass attend l'approbation d'une autre personne. `disabled` : l'ancien comportement à une seule personne (ADR-0009), à demander **par son nom** — le Broker l'annonce au démarrage (« WITHOUT APPROVAL »). Toute autre valeur est une erreur fatale. |
 | Session Broker | `BREAKGLASS_APPROVAL_WINDOW_MINUTES` | Délai laissé pour décider, de 1 à 1440 (défaut **15**). Passé ce délai la demande est `expired` et ne peut plus être décidée. Tout autre texte ou nombre est une erreur fatale. |
+| Session Broker | `BREAKGLASS_REVIEW_DUE_HOURS` | Délai laissé pour faire la revue d'un break-glass terminé (ADR-0193), de 1 à 720 heures (défaut **72**). Passé ce délai, le balayage du Broker écrit `session.breakglass_review_overdue` à l'audit, une fois par session, puis prévient le webhook (`breakglass.review_overdue`). Il n'existe pas de valeur « désactivé » ; un texte, `0`, un négatif ou plus de 720 est une erreur fatale au démarrage. Le Broker annonce le délai au démarrage. |
 | Session Broker | `BREAKGLASS_NOTIFY_URL` | URL d'un webhook (récepteur générique, Slack, Teams, selon `BREAKGLASS_NOTIFY_FORMAT`) prévenu quand une demande break-glass est déposée, approuvée ou rejetée (ADR-0012). Absente : aucune notification, les approbateurs consultent la liste. **https exigé** (http seulement vers une adresse de boucle locale) ; une URL avec identifiants, sans hôte, d'un autre schéma ou illisible est une erreur fatale au démarrage, dont le message ne la répète pas. **L'URL est un secret** (celles de Slack et de Teams en contiennent un) : traitez-la comme tel dans vos manifestes — Secret Kubernetes, pas ConfigMap. Le Broker ne journalise que son schéma et son hôte. |
 | Session Broker | `BREAKGLASS_NOTIFY_FORMAT` | Forme des envois : `generic` (défaut), `slack` ou `teams` (ADR-0074, [`notifications.md`](notifications.md)). Teams exige `teams` et un flux Workflows. Sans URL, ou une autre valeur : le Broker refuse de démarrer. |
 | Session Broker | `BREAKGLASS_MAX_PENDING_PER_REQUESTER` | Nombre maximal de demandes break-glass qu'**un même demandeur** peut avoir en attente, de 1 à 100 (défaut **3**) ; au-delà, `429`. Il n'existe pas de valeur « illimité » ; un texte, `0`, un négatif ou plus de 100 est une erreur fatale au démarrage. Ne s'applique qu'avec `BREAKGLASS_APPROVAL=required` (sans approbation, rien n'attend). Une place se libère quand une demande est décidée ou échue (ADR-0013). |
@@ -60,6 +61,7 @@ curl -X POST https://bastion.example.com/api/v1/policies \
     "name": "oncall-breakglass-prod-db-01",
     "role": "oncall-sre",
     "resourcePattern": "breakglass:account:<id-de-prod-db-01>",
+    "actionPattern": "session:breakglass",
     "effect": "allow"
   }'
 ```
@@ -72,10 +74,11 @@ curl -X POST https://bastion.example.com/api/v1/policies \
 curl -X POST https://bastion.example.com/api/v1/policies \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"name": "incident-lead-approves-prod-db-01", "role": "incident-lead",
-       "resourcePattern": "breakglass-approve:account:<id-de-prod-db-01>", "effect": "allow"}'
+       "resourcePattern": "breakglass-approve:account:<id-de-prod-db-01>",
+       "actionPattern": "session:approve", "effect": "allow"}'
 ```
 
-Évitez `*` et `breakglass*` : ces motifs couvrent **à la fois** la demande et l'approbation, et annulent la double validation. Le moteur compare des rôles et des motifs, pas des personnes : veillez à ce que personne ne détienne les deux rôles sur un même compte — et, de toute façon, **personne n'approuve sa propre demande** (la comparaison porte sur l'identifiant d'utilisateur, pas sur le rôle).
+Un `allow` n'accorde le break-glass que s'il le **nomme** (ADR-0191) : son motif de ressource commence par `breakglass:` ou `breakglass-approve:`. Un motif qui couvrirait la demande ou l'approbation sans les nommer (`*`, `b*`, `breakglass*`, `breakglass-*`) est refusé à la création (`400`). Si une telle politique est déjà en base (écrite avant cette règle), elle n'accorde ni la demande ni l'approbation, et continue d'accorder tout le reste. Au démarrage, Authorization nomme chacune d'elles dans son journal (`WARNING policy … grants no break-glass`) : après une mise à jour, cherchez cette ligne et remplacez la politique par une politique `breakglass:…` nommée si l'urgence en dépendait. Un `deny` sur `*` refuse toujours le break-glass. Le moteur compare des rôles et des motifs, pas des personnes : veillez à ce que personne ne détienne les deux rôles sur un même compte — et, de toute façon, **personne n'approuve sa propre demande** (la comparaison porte sur l'identifiant d'utilisateur, pas sur le rôle).
 
 Demande par l'opérateur (justification d'au moins 10 caractères, durée de 1 à `BREAKGLASS_MAX_MINUTES`) :
 
@@ -92,7 +95,7 @@ curl "https://bastion.example.com/api/v1/sessions?status=pending_approval" -H "A
 # {"items":[{"id":"…","status":"pending_approval","requestedBy":"…","privilegedAccountId":"…","justification":"…","breakGlass":true,"expiresAt":"…"}],"page":1,"pageSize":20,"totalItems":1}
 ```
 
-La liste ne montre **que ce que l'appelant peut approuver maintenant** : pas ses propres demandes, pas les comptes que sa politique `breakglass-approve:` ne couvre pas. Elle est **vide**, jamais en erreur, pour qui n'a aucune autorité : un utilisateur ne peut pas s'en servir pour apprendre quels comptes sont sensibles. Les demandes les plus proches de leur échéance viennent d'abord ; au-delà de 100 demandes en attente la réponse porte `"truncated": true`. Seul `status=pending_approval` est servi (autre chose : `400`). Une dépendance qui ne répond pas donne `503`, jamais une liste partielle : si vous obtenez `503`, ne concluez pas qu'il n'y a rien à décider. L'approbateur relit alors la demande puis décide :
+La liste ne montre **que ce que l'appelant peut approuver maintenant** : pas ses propres demandes, pas les comptes que sa politique `breakglass-approve:` ne couvre pas. Elle est **vide**, jamais en erreur, pour qui n'a aucune autorité : un utilisateur ne peut pas s'en servir pour apprendre quels comptes sont sensibles. Les demandes les plus proches de leur échéance viennent d'abord ; au-delà de 100 demandes en attente la réponse porte `"truncated": true`. `status=pending_approval` sert cette liste, `status=breakglass_review` la file des revues (ci-dessous) ; autre chose : `400`. Une dépendance qui ne répond pas donne `503`, jamais une liste partielle : si vous obtenez `503`, ne concluez pas qu'il n'y a rien à décider. L'approbateur relit alors la demande puis décide :
 
 ```sh
 curl https://bastion.example.com/api/v1/sessions/<id> -H "Authorization: Bearer $APPROVER_TOKEN"   # qui, quel compte, pourquoi, échéance
@@ -106,4 +109,33 @@ Après `approve`, la session est `active` et la durée demandée court **à part
 
 **La notification est une courtoisie, pas un contrôle.** Elle part après coup, en arrière-plan, sans nouvelle tentative (5 s, 16 envois simultanés au plus) : un canal en panne, lent ou hostile ne retarde ni ne bloque aucune demande ni aucune décision, il laisse une ligne dans le journal du Broker (`notification … not delivered`). La liste est le filet. Le message nomme la session, le compte, le demandeur, la durée et l'échéance ; il **ne contient ni la justification ni rien de la cible** — le détail s'obtient en s'authentifiant, par la liste. Au démarrage le Broker dit où il notifie, ou qu'il n'a « no notification channel ». Le message n'est pas signé ; l'URL est le seul secret que le destinataire ait pour croire qu'il vient du Broker.
 
-Ce que la double validation ne fait **pas** : elle ne détecte pas deux comptes tenus par la même personne, ne remplace pas la revue après l'incident (non implémentée), n'a qu'un approbateur (pas de quorum), et n'audite pas l'expiration d'une demande non décidée (le statut se lit `expired`).
+Ce que la double validation ne fait **pas** : elle ne détecte pas deux comptes tenus par la même personne, ne remplace pas la revue après l'incident (section suivante), n'a qu'un approbateur (pas de quorum), et n'audite pas l'expiration d'une demande non décidée (le statut se lit `expired`).
+
+### La revue après l'incident (ADR-0193)
+
+Tout break-glass **accordé** doit une revue : celui qu'un approbateur a approuvé, et celui créé sous `BREAKGLASS_APPROVAL=disabled`. La dette est écrite par l'octroi même, sous le MAC de la ligne (ADR-0116) : personne ne l'efface en base sans rendre la ligne invérifiable. Une demande rejetée ou périmée sans décision ne doit rien. La réponse d'une session porte `breakGlassReview` : `{"owed": true}` tant que la revue est due, puis `reviewedBy`, `reviewedAt` et `outcome`.
+
+**Qui revoit.** Une troisième personne : ni le demandeur ni l'approbateur (comparaison des identifiants), avec sa propre politique, qui doit nommer son préfixe (ADR-0191) :
+
+```sh
+curl -X POST https://bastion.example.com/api/v1/policies -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"name": "bg-review-prod-db-01", "role": "security-reviewer",
+       "resourcePattern": "breakglass-review:account:<id-de-prod-db-01>",
+       "actionPattern": "session:review", "effect": "allow"}'
+```
+
+Ni `breakglass:*` ni `breakglass-approve:*` ne l'accordent, et un `allow` sur `*` non plus.
+
+**Quand.** Une fois la session terminée ou expirée ; avant : `409`. La file du relecteur ne montre que ce qu'il peut revoir, la fin la plus ancienne d'abord, et chaque session servie est un événement `session.listed` :
+
+```sh
+curl "https://bastion.example.com/api/v1/sessions?status=breakglass_review" -H "Authorization: Bearer $REVIEWER_TOKEN"
+curl -X POST https://bastion.example.com/api/v1/sessions/<id>/review -H "Authorization: Bearer $REVIEWER_TOKEN" \
+  -d '{"outcome": "justified", "note": "panne du recorder confirmée ; commandes conformes à INC-4521"}'
+```
+
+`outcome` vaut `justified` ou `unjustified` ; `note` fait de 1 à 256 octets, sans saut de ligne. `session.breakglass_reviewed` (conclusion et note) est écrit **avant** que la revue soit enregistrée ; une seule revue par session (`409` ensuite). Relisez l'enregistrement de la session avant de conclure : la revue est une déclaration, l'audit dit qui l'a faite, pas avec quel soin.
+
+**Une revue en retard se voit (incrément 2).** `BREAKGLASS_REVIEW_DUE_HOURS` après la fin d'un break-glass (72 heures par défaut), s'il n'a toujours pas de revue, le balayage du Broker (`SESSION_EXPIRY_SWEEP_SECONDS`) écrit `session.breakglass_review_overdue` à l'audit : action du système, sans acteur, avec `requestedBy`, `approvedBy` (absent si le break-glass a été accordé sans approbation) et `dueHours`. Il le fait **une fois par session**, quel que soit le nombre de répliques. **Ensuite seulement**, il prévient le webhook des approbateurs (`BREAKGLASS_NOTIFY_URL`) sous l'événement `breakglass.review_overdue`, dont le texte nomme la session, le demandeur, le compte et l'approbateur. Si l'audit est indisponible, l'alerte attend le balayage suivant et personne n'est prévenu avant qu'elle soit écrite. Une alerte ne se répète pas : la file reste la liste à jour. Une revue en retard ne bloque aucune demande de break-glass, et la revue reste possible après l'alerte.
+
+**Dans l'Admin UI (incrément 3).** Sessions, onglet `Revues d'urgence` (adresse `/sessions/reviews`) : la file `GET /sessions?status=breakglass_review`, avec le demandeur, l'approbateur (« personne » pour un break-glass accordé sans approbation), le compte, la justification, le ticket et la fin prévue. L'onglet n'existe que pour qui détient une politique `breakglass-review:` (capacité `sessions.reviewBreakGlass`, ADR-0131) ; à l'adresse directe, qui n'en a pas reçoit le même `403` que pour une page. `Revoir` ouvre le formulaire : une conclusion à choisir (aucune n'est présélectionnée) et une note d'une ligne, 256 octets au plus, contrôlées avant l'envoi comme le Broker les contrôle. Le corps envoyé ne porte que `outcome` et `note`. Un `409` (revue faite entre-temps, session plus revoyable) ferme le formulaire, le dit et relit la file ; un `403` reste affiché dans le formulaire. Une ligne qui serait la sienne (demandeur ou approbateur) ne propose pas `Revoir`, même si le Broker ne la liste jamais. L'écran montre ce que le Broker dit ; il ne décide rien.

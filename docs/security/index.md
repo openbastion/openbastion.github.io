@@ -5,11 +5,14 @@ Pour le responsable sécurité, l'auditeur et le contributeur qui touche à une 
 | Page | Contenu |
 |---|---|
 | [`security-overview.md`](security-overview.md) | Les trois invariants, la sécurité transverse |
-| [`threat-model.md`](threat-model.md) | Modèle de menace |
+| [`threat-model.md`](threat-model.md) | Modèle de menace global |
+| [`threat-model-agents.md`](threat-model-agents.md) | Analyse STRIDE/DREAD des Network Agent et Security Agent, frontières de confiance et plan de vérification v0.0.3 |
 | [`network-security.md`](network-security.md) | Sécurité du transport (mTLS interne, TLS en bordure) |
 | [`authentication.md`](authentication.md) | Authentification |
 | [`authorization-rbac-abac.md`](authorization-rbac-abac.md) | Autorisation (RBAC dans le MVP) |
 | [`secrets-management.md`](secrets-management.md) | Secrets : chiffrement, scopes, purge |
+| [`secret-injection-step-up-contract.md`](secret-injection-step-up-contract.md) | Contrat du step-up MFA et de l'injection Vault ADR-0097 : Gateway, Broker, Vault, proxy et UI |
+| [`threat-model-secret-injection-adr-0097.md`](threat-model-secret-injection-adr-0097.md) | Revue STRIDE du parcours A, contrôles prouvés, risques résiduels et tests de clôture |
 | [`key-management.md`](key-management.md) | Clés de chiffrement : clé locale ou Transit d'OpenBao, mise en place, migration, pannes (ADR-0049) |
 | [`secure-development.md`](secure-development.md) | Sécurité applicative |
 | [`session-security.md`](session-security.md) | Couche proxy : clé d'hôte, enregistrement, révocation |

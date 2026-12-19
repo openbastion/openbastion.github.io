@@ -66,4 +66,119 @@ sftp -P 2222 operator@bastion        # puis le ticket
 scp -P 2222 rapport.pdf operator@bastion:/srv/depot/
 ```
 
-**Chaque transfert est enregistré avant d'être transmis**, dans l'enregistrement de la session (le même que les commandes, relu par `GET /sessions/{id}/recording`) : l'ouverture d'un fichier (`sftp open "…" for writing`), chaque modification (`remove`, `rename`, `mkdir`, `rmdir`, `setstat`, `symlink`, `hardlink`, requêtes étendues), et à la fermeture le sens, la taille et le **SHA-256** du contenu (`sftp upload "…" (n bytes, sha256 …)`). Le **contenu n'est pas gardé**. Si le Command Recorder n'acquitte pas, le paquet n'est pas transmis et la session s'arrête. Toute autre commande (`ssh bastion id`, `rsync`…) est refusée.
+**Chaque transfert est enregistré avant d'être transmis**, dans l'enregistrement de la session (le même que les commandes, relu par `GET /sessions/{id}/recording`) : l'ouverture d'un fichier (`sftp open "…" for writing`), chaque modification (`remove`, `rename`, `mkdir`, `rmdir`, `setstat`, `symlink`, `hardlink`, requêtes étendues), et à la fermeture le sens, la taille et le **SHA-256** du contenu (`sftp upload "…" (n bytes, sha256 …)`). Le **contenu n'est pas gardé**. Si le Command Recorder n'acquitte pas, le paquet n'est pas transmis et la session s'arrête. Toute autre commande (`ssh bastion id`…) est refusée.
+
+## Explorateur SFTP du User Portal (ADR-0202)
+
+L'explorateur navigateur est distinct du SFTP/SCP natif décrit ci-dessus. Il est désactivé par défaut et nécessite les trois interrupteurs de déploiement :
+
+- `WEB_SSH_TERMINAL_ENABLED=true` et `WEB_SSH_SFTP_ENABLED=true` sur la Gateway ;
+- `SSH_WEB_SFTP_ENABLED=true` sur le SSH Proxy ;
+- `VITE_OPENBASTION_WEB_TERMINAL=true` et `VITE_OPENBASTION_WEB_SFTP=true` dans le build du User Portal.
+
+Voir [`deploy/docker-compose/README.md`](https://github.com/openbastion/openbastion/blob/main/deploy/docker-compose/index.md) pour l'initialisation Redis et la recréation de la stack. Le terminal web doit être activé avant SFTP. Si un seul interrupteur manque, la fonction reste indisponible.
+
+Dans l'Admin UI, ouvrez un compte **SSH** puis **« Transferts SFTP navigateur »**. Les deux autorisations sont indépendantes et désactivées par défaut :
+
+- **Envoyer des fichiers vers la cible** (`uploadEnabled`) ;
+- **Télécharger des fichiers depuis la cible** (`downloadEnabled`).
+
+L'action est protégée par la capacité `accounts.browserSFTPPolicy` et par l'autorisation Vault `vault:account:browser-sftp-policy`. Le Vault revérifie les rôles et écrit l'événement d'audit avant de persister la politique. L'API équivalente est :
+
+```sh
+curl -X PUT https://bastion.example.com/api/v1/vault/accounts/{accountId}/browser-sftp-policy \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"browserSftpPolicy":{"uploadEnabled":true,"downloadEnabled":false}}'
+```
+
+La politique est appliquée une seconde fois dans le SSH Proxy : masquer un bouton dans le portail n'est jamais une autorisation. Chaque transfert utilise le ticket à usage unique de la session, passe par le proxy et produit des événements signés `session.sftp_transfer_started` puis `session.sftp_transfer_completed`, `session.sftp_transfer_failed` ou `session.sftp_transfer_incomplete`. L'intention est acquittée avant l'ouverture du fichier cible ; le résultat avant l'acquittement de fermeture au navigateur. Une panne de l'Audit Service bloque le début du transfert ou ferme le canal.
+
+Limites par défaut : 100 Mio par fichier, 1 000 entrées par répertoire, 4 handles ouverts, 16 lectures en attente, 15 minutes par transfert, 30 minutes par rattachement, 256 octets par chemin et 1 Mio/s par direction (`SSH_WEB_SFTP_MAX_BYTES_PER_SECOND`). Les limites de handles, de lectures en attente, de taille, de durée et de chemin sont imposées par le SSH Proxy ; elles ne sont pas négociables par le navigateur. Le proxy ne conserve pas le contenu. Il ne propose ni suppression, ni renommage, ni création de répertoire, ni changement de permissions. Le SHA-256 intégral n'est publié que si le transfert est complet ; un transfert échoué ou interrompu garde son statut et le nombre d'octets confirmés sans hash intégral trompeur.
+
+## Tunnels locaux SSH (ADR-0204)
+
+Un compte SSH peut autoriser des tunnels TCP locaux vers une liste fermée de destinations. La liste est **vide par défaut**, limitée à 32 couples hôte/port exacts ; aucun joker, intervalle de ports ou destination libre. Dans l'Admin UI, ouvrez le compte SSH puis **« Tunnels SSH locaux »**. L'action exige `accounts.sshTunnelPolicy` et l'autorisation Vault `vault:account:ssh-tunnel-policy` sur `vault:account-admin:{id}`. Le seed `vault-admin` ajoute cette permission aux installations Base44 ; les autres déploiements doivent créer la politique correspondante.
+
+Exemple d'administration :
+
+```sh
+curl -X PUT https://bastion.example.com/api/v1/vault/accounts/acc_prod_db/ssh-tunnel-policy \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"sshTunnelPolicy":{"destinations":[{"host":"db.internal","port":5432}]}}'
+```
+
+La politique du compte ne suffit pas à ouvrir un tunnel. L'opérateur doit aussi recevoir une autorisation distincte `session:tunnel:open` sur `ssh-tunnel:account:acc_prod_db`, en plus de `session:create` sur le compte Vault. Exemple de politique Authorization :
+
+```json
+{
+  "name": "database-operator-tunnel-prod-db",
+  "role": "database-operator",
+  "resourcePattern": "ssh-tunnel:account:acc_prod_db",
+  "actionPattern": "session:tunnel:open",
+  "effect": "allow"
+}
+```
+
+Après ouverture d'une session SSH, l'opérateur peut créer un tunnel local :
+
+```sh
+ssh -N -L 127.0.0.1:15432:db.internal:5432 -p 2222 operator@bastion
+```
+
+À l'invite de mot de passe SSH, fournir le `connection_ticket` à usage unique retourné par `POST /sessions/{id}/connect`. Ne pas placer ce ticket dans les arguments du processus, une URL ou un journal ; il est consommé au handshake SSH.
+
+Chaque canal `direct-tcpip` est revalidé par le proxy : capacité signée de session, hôte et port exacts, résolution DNS côté serveur et validation de **toutes** les adresses résolues avant de composer la connexion vers une IP. Les loopback, link-local, multicast, plages réservées et adresses de métadonnées cloud sont refusées ; les IP privées ne sont joignables que si elles figurent explicitement dans la liste. Huit canaux concurrents maximum par session ; ils partagent les mêmes buckets de débit par sens, `SSH_SESSION_MAX_BYTES_PER_SECOND`. Ils expirent avec la session et sont fermés après cinq minutes sans trafic.
+
+**Limite d'audit assumée :** le contenu du tunnel n'est ni enregistré ni inspecté. OpenBastion audite l'acteur, le compte, la destination, l'ouverture, la fermeture, les octets et la durée. L'ouverture est refusée si l'événement signé n'est pas acquitté. Si l'audit de fermeture échoue après coupure, l'échec apparaît dans les journaux du proxy mais n'est pas garanti par une outbox durable. Les transferts distants sont refusés ; `-D` reste borné à la même allowlist. Un opérateur peut utiliser une destination SSH explicitement autorisée comme saut `ProxyJump` : le protocole ne permet pas de distinguer ce flux TCP d'un autre sans inspecter son contenu. N'autorisez pas de serveur SSH dans l'allowlist si vous ne voulez pas cette possibilité. Une modification de politique s'applique aux tickets suivants ; révoquez la session pour couper un tunnel déjà ouvert.
+
+## rsync (ADR-0082)
+
+`rsync` passe par le proxy, dans les deux sens, avec le même ticket :
+
+```sh
+rsync -a -e 'ssh -p 2222' ./depot/ operator@bastion:/srv/depot/      # puis le ticket
+rsync -a -e 'ssh -p 2222' operator@bastion:/srv/journaux/ ./journaux/
+```
+
+Le proxy n'accepte que le côté serveur de rsync, dans une grammaire fermée : un seul chemin, sans `..`, ni `~` en tête, ni caractère non ASCII. Les options qui écrivent ailleurs sur la cible sont refusées (`--log-file`, `--temp-dir`, `--partial-dir`, `--backup-dir`, `--link-dest`…), comme `--rsync-path`, `-s`/`--secluded-args`, `--remove-source-files` et le mode démon (`rsync://`). Un chemin relatif part du répertoire personnel du compte : écrire `dossier/`, pas `~/dossier/`.
+
+**L'enregistrement de la session dit le transfert avant qu'il commence** : sens, chemin, options (`rsync upload to "…" (options …)`). À la fin, il dit le statut de sortie, la durée et les octets du flux dans chaque sens (`… ended: exit 0, 1.2s, stream …`). Si le Command Recorder n'acquitte pas le début, rsync ne démarre pas sur la cible. **Contrairement à SFTP et SCP, ni les noms ni les tailles ni les empreintes des fichiers ne sont enregistrés** : le proxy ne décode pas le protocole rsync, et les compteurs sont ceux du flux encodé.
+
+## Débit d'une session SSH (ADR-0172)
+
+Le proxy SSH peut borner le débit de chaque session, dans chaque sens, quel que soit le mode : shell, SFTP, scp ou rsync. Il se règle par `SSH_SESSION_MAX_BYTES_PER_SECOND`, en octets par seconde (voir `docs/deployment/configuration.md`). La valeur est commune à toutes les sessions de l'instance.
+
+- Au-delà de la limite, un transfert **ralentit** : il n'est ni coupé ni refusé. Une seconde de débit peut passer d'un coup.
+- Une révocation ou une expiration coupe la session sur-le-champ, même sous limite.
+- L'enregistrement de chaque session commence par `session rate limit: <n> bytes/s each way`. Un auditeur sait donc pourquoi un transfert a pris son temps.
+- Les canaux de tunnel local d'une même session partagent les mêmes buckets agrégés par sens ; plusieurs sessions d'un même utilisateur additionnent leurs débits. La limite ne varie pas d'un compte à l'autre.
+
+## Comptes RDP d'un domaine qui ferme NTLM : Kerberos (ADR-0100)
+
+Un domaine Active Directory qui refuse NTLM (stratégie « Restreindre NTLM ») ferme ses cibles RDP à NTLMv2. Pour un tel compte, donnez au Vault **son royaume et ses KDC** : ses sessions s'authentifient alors **par Kerberos seul**. NTLM n'est plus ni proposé ni envoyé, et si un KDC ou la cible refuse Kerberos, la session s'arrête : il n'y a **aucun repli**.
+
+Dans l'Admin UI, bouton **« Kerberos »** d'un compte RDP (capacité `accounts.kerberos`). Par l'API :
+
+```sh
+curl -X PUT https://bastion.example.com/api/v1/vault/accounts/{accountId}/kerberos \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"kerberos": {"realm": "CORP.EXAMPLE.COM", "kdcs": ["dc1.corp.example.com", "dc2.corp.example.com:88"]}}'
+# -> {"kerberos":{"realm":"CORP.EXAMPLE.COM","kdcs":["dc1.corp.example.com:88","dc2.corp.example.com:88"]}}
+```
+
+`{"kerberos": null}` (bouton « Revenir à NTLM ») retire les réglages. L'action est réservée aux administrateurs du compte (`vault:account:kerberos`) et écrite dans l'audit avant d'avoir lieu (`vault.kerberos_set`).
+
+- **Le ticket est demandé pour `TERMSRV/<nom épinglé>`**, le nom contre lequel le certificat TLS de la cible est vérifié. Épinglez donc la cible **à son nom d'hôte**, pas à une adresse IP : un compte épinglé à une IP refuse Kerberos (`409`). Ce nom doit être un nom de service de la machine dans le domaine (Windows enregistre `TERMSRV/<son nom DNS>`) ; sinon, ajoutez-le avec `setspn -S TERMSRV/<nom épinglé> <machine>`.
+- **L'utilisateur du compte est un nom du royaume** (`ops`), sans `DOMAINE\` ni `@royaume`.
+- **Les KDC sont explicites** : un à quatre contrôleurs de domaine, `hôte` ou `hôte:port` (88 par défaut). Aucune découverte DNS n'est faite. **Le proxy RDP doit pouvoir les joindre en TCP** : c'est un flux réseau de plus, à ouvrir et à surveiller.
+- **Seul AES est accepté** (RC4 et DES sont refusés). Un compte qui n'a pas de clé AES, par exemple un mot de passe jamais changé depuis une migration ancienne, doit changer de mot de passe.
+- **Ce que voit l'opérateur** : un mot de passe refusé par le KDC donne `target_auth_failed`, comme en NTLM. Un KDC injoignable ou un ticket refusé par la cible donne `kerberos_failed` : vérifiez le royaume, les KDC du compte et le flux du proxy vers eux. NTLM n'est jamais tenté à la place.
+- **Éprouvé** contre le KDC MIT et contre un Windows Server 2022 contrôleur de domaine qui refuse NTLM.
+
+## Hôtes de sessions Bureau à distance (RDSH) et licences (ADR-0099)
+
+Un hôte de sessions adossé à un serveur de licences mène l'échange de licences complet : le proxy y répond, garde la licence émise et la présente de nouveau à la connexion suivante vers la même cible pour le même utilisateur.
+
+- **Mode par utilisateur seulement.** Les licences sont gardées **en mémoire**, le temps du processus du proxy. En mode par utilisateur, une licence perdue ne coûte rien. **En mode par appareil, chaque licence que le proxy perd (à chaque redémarrage, ou par instance du proxy) consomme une licence d'accès client de plus**, jusqu'à épuisement. Configurez vos hôtes en mode par utilisateur avant d'y faire passer le bastion.
+- Un hôte qui refuse la licence (serveur de licences injoignable hors période de grâce, plus de licence disponible) refuse la session : l'opérateur voit `target_unreachable`.
+

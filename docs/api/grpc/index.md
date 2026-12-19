@@ -148,6 +148,13 @@ message TerminateSessionRequest {
 
 **Lecture d'une session : son demandeur, son décideur ou une politique de lecture (ADR-0019).** `GetSession` est implémenté en HTTP/JSON par `GET /sessions/{id}?callerId=&actorRoles=`, où `callerId` et `actorRoles` (rôles séparés par des virgules, **encodés**) sont **construits par le Gateway** à partir du jeton vérifié : la requête et le corps du client sont écartés, et la route n'est appelable que par le Gateway (ADR-0010 ; le Vault, le proxy, l'enregistreur et l'outil d'exploitation sont refusés à la porte). Le Broker sert le demandeur de la session et la personne qui l'a décidée (`DecidedBy`) sans consulter personne, et tout autre appelant seulement s'il détient une politique sur la ressource `session-read:account:{accountId}` (action `session:read`, refusée par défaut, préfixe distinct de `vault:`, `breakglass:`, `breakglass-approve:` et `session-terminate:`). Ordre : l'appelant vide (`403`), la session (`404`), l'appelant (`403`, quel que soit l'état), l'Authorization Service (`503`, échec fermé, pour un tiers seulement), l'audit (`503`, pour un tiers seulement, ADR-0021) ; une erreur du store qui n'est pas « introuvable » est un `503`, jamais un `404`. Le refus ne dit rien de la session (pas même la raison de l'Authorization Service, qui nomme le compte). **Une lecture servie à un titulaire de politique est enregistrée *avant* d'être servie (ADR-0021)** : événement `session.read`, `success=true`, ressource `session`, sous le nom de l'appelant que le Gateway a nommé, sans budget ; si l'événement ne peut pas être écrit la lecture n'est pas servie (`503`, la cause dans le journal du Broker) — c'est « enregistrer ou refuser » appliqué à ce qui divulgue. **Une lecture servie au demandeur ou au décideur n'écrit rien** et ne dépend pas de l'audit, et toute lecture reste hors du budget d'actions (ADR-0016) ; **un refus est audité, dans la limite d'un budget par identité (ADR-0020)** : événement `session.read`, `success=false`, ressource `session`, sous le nom de l'appelant que le Gateway a nommé (jamais le demandeur, jamais une valeur de la requête du client), au plus une rafale `SESSION_READ_AUDIT_BURST` (10) puis `SESSION_READ_AUDIT_RATE_PER_MINUTE` (6) par minute, par processus ; le refus est identique que l'événement soit écrit ou non, et une panne de l'audit n'en change pas la réponse (elle est dans le journal du Broker). Aucun changement de schéma ni de proto : `GetSessionRequest` portait déjà `RequestContext`. Réponses : `200`, `401`, `403`, `404`, `503`.
 
+**Les sessions de leur demandeur (ADR-0161 § 2).** `GET /sessions/mine?callerId=&limit=&status=&cursor=`, appelable par le seul Gateway.
+- `callerId` est l'utilisateur du jeton vérifié, posé par le Gateway. Le client donne `limit` (1 à 100, 50 par défaut), `status` (statut effectif) et `before`, relayé en `cursor`. Tout autre paramètre, ou un paramètre répété, donne `400`.
+- Le Broker relit les sessions de ce demandeur, les plus récentes d'abord, par la même requête que la recherche (index `sessions_requester_created_idx`, migration 009). Il vérifie que chaque ligne a bien ce demandeur et qu'elle est attestée (ADR-0116 § 8).
+- Une ligne non attestée, ou qui échoue sa vérification, rend la page indisponible (`503`), sans dire quelle session.
+- Pas de politique ni d'écriture d'audit : ce sont les lectures que `GetSession` sert déjà au demandeur.
+- Le Gateway ne relaie une page que si chaque session a pour demandeur l'utilisateur du jeton.
+
 **Fin de session : son demandeur ou une autorité déclarée (ADR-0017).** `TerminateSession` est implémenté en HTTP/JSON par `DELETE /sessions/{id}` avec un corps `{callerId, actorRoles}` **construit par le Gateway** à partir du jeton vérifié (le corps du client est écarté ; sans `callerId`, `403`). Le Broker accepte le demandeur de la session sans consulter personne, et tout autre appelant seulement s'il détient une politique sur la ressource `session-terminate:account:{accountId}` (refusé par défaut, préfixe distinct de `vault:`, `breakglass:` et `breakglass-approve:`). Ordre : la session (`404`), l'appelant (`403`, quel que soit l'état), l'état (`409`) ; Authorization injoignable : `503`, rien n'est terminé. Le refus est audité (`session.terminate`, échec) sous le nom **de l'appelant** ; le succès l'est, après l'action, sous le nom de celui qui a terminé. Le passage à `terminated` est une comparaison-échange (`SaveIfStatus`, depuis `active`) : de deux personnes simultanées, une réussit. Aucun changement de schéma ni de proto : `TerminateSessionRequest` portait déjà `RequestContext`. Réponses : `200`, `403`, `404`, `409`, `429` (budget d'actions, ADR-0016), `503`. **Terminer coupe (ADR-0018, voir §4) :** le Broker appelle la révocation du proxy **avant** de changer son enregistrement ; si le proxy ne confirme pas, rien n'est terminé (`503`).
 
 ## 4. Session Broker → Proxy — `ProxyControl`
@@ -187,6 +194,36 @@ message EstablishSessionRequest {
   // comme d'habitude. La dérogation est auditée (session.breakglass) avant que
   // le credential ne soit récupéré.
   bool break_glass = 7;
+  // Famille du protocole cible (ssh, vnc, rdp). Les proxies refusent les moteurs non implémentés.
+  string protocol = 8;
+  // Sens du presse-papiers accordés par le Broker à la création (ADR-0096 §1), chacun son
+  // droit ; faux = refusé. RDP seulement : rdp-vnc-proxy refuse un droit pour un autre protocole.
+  bool clipboard_to_target = 9;
+  bool clipboard_from_target = 10;
+  // Écran d'une session RDP (ADR-0132), résolu par le Broker contre le profil du compte :
+  // canal (graphics, bitmap) et profondeur de couleur (16, 32). Vides : le défaut du proxy.
+  // RDP seulement.
+  string screen_channel = 11;
+  int32 color_depth = 12;
+  // Droits directionnels de l'explorateur SFTP navigateur (ADR-0202), résolus
+  // par le Broker depuis la politique du compte. Faux par défaut ; consommés
+  // uniquement par SSH Proxy, jamais interprétés comme une autorisation globale.
+  bool browser_sftp_upload_enabled = 13;
+  bool browser_sftp_download_enabled = 14;
+  // Actor/account identities and the tunnel grant are injected by Session Broker over mTLS.
+  string actor_id = 15;
+  string account_id = 16;
+  bool ssh_tunnel_allowed = 17;
+  SSHTunnelPolicy ssh_tunnel_policy = 18;
+}
+
+message SSHTunnelPolicy {
+  repeated SSHTunnelDestination destinations = 1;
+}
+
+message SSHTunnelDestination {
+  string host = 1; // DNS ASCII canonical or IP literal; no wildcard.
+  uint32 port = 2; // explicit TCP port, 1..65535.
 }
 
 message EstablishSessionResponse {
@@ -213,9 +250,19 @@ message HealthStatus {
 }
 ```
 
+**Droits SFTP navigateur (ADR-0202).** `browser_sftp_upload_enabled` et `browser_sftp_download_enabled` sont résolus par le Session Broker depuis la politique persistée du compte ; ils sont faux si la fonctionnalité ou la direction n'est pas explicitement activée. Le Broker les transmet à l'instance SSH Proxy sélectionnée dans `EstablishSessionRequest`. Seul le SSH Proxy les consomme pour ouvrir le canal SFTP navigateur et appliquer les contrôles de direction ; les autres proxies les ignorent. Ils ne contiennent ni chemin, ni nom d'utilisateur cible, ni secret et ne remplacent jamais le ticket à usage unique de session.
+
+**Transfert local SSH (ADR-0204).** `ssh_tunnel_allowed` est un droit lié à la session, vérifié par Authorization sur `ssh-tunnel:account:{id}` / `session:tunnel:open` lors de la création, signé avec les métadonnées de session et transmis par le Broker. `ssh_tunnel_policy` est la liste exacte des destinations `{host, port}` issue du Vault ; elle est vide par défaut et limitée à 32 entrées. `actor_id` et `account_id` sont injectés par le Broker mTLS, jamais par le client SSH. Le proxy n'accepte `direct-tcpip` que si le droit et l'entrée exacte sont présents. Il résout le DNS côté serveur, valide toutes les adresses et se connecte à une IP validée. Il acquitte `session.tunnel_opened` avant `Accept`, refuse si l'audit est indisponible, puis émet `session.tunnel_closed` avec octets et durée. Le contenu du tunnel n'est pas enregistré ni inspecté ; les canaux autres que `session` et `direct-tcpip` ainsi que le forwarding distant restent refusés. Un proxy SOCKS (`-D`) peut ouvrir des canaux `direct-tcpip`, mais chacun reste borné à la même allowlist exacte. Limite de protocole : `ProxyJump` vers un serveur SSH explicitement présent dans l'allowlist est techniquement possible ; le proxy ne peut distinguer ce flux TCP d'un flux applicatif sans inspecter le contenu. La politique de compte et le droit sont figés au moment où le ticket est émis ; les changements s'appliquent aux connexions suivantes, la révocation de session coupe les canaux existants.
+
 **Révocation d'une session (ADR-0018).** `TerminateSession` est implémenté côté proxy SSH par une route HTTP interne, `POST /internal/v1/revoke-session`, **appelable par le seul Session Broker** (ADR-0010 : une règle par route ; Vault, Gateway et outil d'exploitation sont refusés à la porte). Corps : `{"session_id": "...", "ttl_seconds": N}` — `N` est le temps que la session avait encore, plus une marge d'une minute (`RevocationMargin`) : c'est la durée pendant laquelle le proxy se souvient de la révocation (plafonnée à 7 jours). Réponse `200` `{"tickets_revoked": n, "connections_cut": m}` **seulement quand plus aucune connexion de la session ne reste ouverte** ; `503` si une connexion ne s'est pas fermée dans les 5 secondes (ou si le proxy n'a pas de registre), `400` pour un corps invalide (identifiant vide, `ttl_seconds` nul ou négatif), `405` hors `POST`. Idempotente : une session inconnue du proxy est un `200` qui ne coupe rien. Dans cet ordre, le proxy se souvient de la révocation, signale l'arrêt à chaque connexion ouverte (cause `ErrSessionRevoked`), jette les tickets non utilisés (leur jeton de portée Vault avec eux), attend la fin des relais. Dès lors, `establish-session` répond `409` pour cette session, et `Serve` refuse d'enregistrer une connexion pour elle (`proxycore.LiveSessions`, partagé avec le pipeline). Le proxy audite `session.revoked` (succès) pour chaque connexion coupée, puis `session.terminate`. **Limites :** le proxy est en instance unique dans le MVP (tickets, connexions et mémoire des révocations sont en mémoire : avec plusieurs réplicas la révocation en atteindrait un) ; la mémoire est perdue au redémarrage (sans danger : le Broker n'émet plus de ticket pour une session terminée).
 
 **Plusieurs instances (ADR-0046).** Les routes ne changent pas. Le Broker appelle `establish-session` sur **une** instance (à tour de rôle, la suivante si elle échoue ; un refus d'enregistrer, ADR-0008, l'emporte sur les autres échecs) et rend à l'opérateur le `proxy_endpoint` de celle-ci, qui vient de son `SSH_PUBLIC_ENDPOINT`. Il appelle `revoke-session` sur **toutes**, en parallèle ; la terminaison n'est faite que si toutes répondent `200`.
+
+## 4 bis. API Gateway ↔ SSH Proxy — flux terminal navigateur (ADR-0201)
+
+Ce flux n'est pas un RPC gRPC : il transporte un flux PTY bidirectionnel et utilise WebSocket sur HTTP Upgrade sous mTLS. La Gateway appelle `GET /internal/v1/terminal` sur `SSH_PROXY_URL`, avec l'identité mTLS `api-gateway` ; le SSH Proxy n'autorise que cet appelant sur cette route. Le sous-protocole est `openbastion.ssh-terminal.v1`. L'en-tête `Authorization: Bearer <connection_ticket>` transporte le ticket émis par `EstablishSession`, qui est consommé atomiquement par le même registre que le listener SSH natif. Le ticket ne vient jamais du navigateur et ne figure ni dans l'URL ni dans les trames.
+
+Le Proxy ne répond `ready` qu'après admission d'enregistrement, récupération du credential via Vault, vérification de la clé hôte, authentification SSH cible et ouverture du PTY. Le message `ready` est un texte JSON strict ; ensuite, les deux sens transportent les octets PTY en trames binaires et le contrôle `resize` en texte JSON strict. Les deux services réappliquent les limites décrites dans ADR-0201 et `pkg/terminalstream`. La fermeture, la révocation, l'expiration ou la perte de l'enregistrement annule le flux et ferme la connexion cible. Le chemin natif SSH TCP demeure inchangé.
 
 ## 5. Proxy ↔ Vault — le contrat le plus sensible
 
@@ -292,6 +339,8 @@ message FetchCredentialResponse {
   string target_user = 6;          // nom du compte cible pour RDP/VNC (ADR-0071)
   string tls_certificate_sha256 = 7; // empreinte SHA-256 du certificat feuille épinglé
   string target_domain = 8;        // nom DNS/IP vérifié dans le certificat TLS
+  string kerberos_realm = 9;       // royaume du compte RDP (ADR-0100) : posé, Kerberos seul, sans repli NTLM ; vide : NTLMv2
+  repeated string kerberos_kdcs = 10; // ses KDC, hôte:port, un à quatre ; le ticket nomme TERMSRV/<target_domain>
 }
 
 message OnboardAccountRequest {
@@ -486,7 +535,7 @@ Les détails sont des métadonnées bornées (clé `a-z`, chiffres, `_` et `.` ;
 
 **Alertes poussées (ADR-0045).** Le contrat d'`EmitEvent` ne change pas. Après l'écriture, un événement dont le couple (action, émetteur du certificat) est une alerte déclarée — aujourd'hui `vault.rotation_overdue` écrit par `password-vault` — est poussé par l'Audit Service vers `ALERT_NOTIFY_URL`, hors de la requête : la réponse n'attend pas le canal et n'en dit rien. Le même événement écrit par un autre émetteur est enregistré et n'est pas poussé. Le message sortant est décrit dans `docs/administration/notifications.md` ; ce n'est pas un contrat gRPC.
 
-## 8. Broker/Gateway → Authorization Service — `Authorization`
+## 8. Broker/Gateway/Workflow Service → Authorization Service — `Authorization`
 
 ```protobuf
 // proto/authz/v1/authorization.proto
@@ -504,15 +553,38 @@ service Authorization {
 message CheckAccessRequest {
   openbastion.common.v1.RequestContext context = 1;
   string resource = 2;            // ex. "vault:account:prod-db-01"
-  string action = 3;              // ex. "session:create"
+  string action = 3;              // ex. "session:create" ; obligatoire, évaluée avec resource (ADR-0114)
 }
 
 message CheckAccessResponse {
   bool allowed = 1;
-  bool requires_approval = 2;     // false en MVP (pas de Workflow Service) ; actif dès v0.0.1
+  bool requires_approval = 2;     // réservé, toujours false ; ADR-0138 résout N+1 dans Workflow Service
   string decision_reason = 3;
 }
+
+// ADR-0131 : les capacités de l'Admin UI, demandées par la Gateway pour les rôles du jeton
+// qu'elle a vérifié. ADR-0161 : le Password Vault pose les mêmes questions exactes, par lots,
+// pour le catalogue d'un opérateur (session:create sur vault:account:{id}) ; aucun autre appelant.
+// Transport actuel : POST /authz/v1/capabilities, HTTP/JSON sous mTLS.
+message CapabilityQuery {
+  string resource = 1;            // ressource exacte, ou préfixe quand prefix = true
+  string action = 2;
+  bool prefix = 3;                // l'action est-elle permise sur au moins une ressource du préfixe ?
+}
+
+message CapabilitiesRequest {
+  repeated string actor_roles = 1;          // de 1 à 100 questions ; corps ≤ 64 Kio
+  repeated CapabilityQuery queries = 2;
+}
+
+message CapabilitiesResponse {
+  repeated bool allowed = 1;      // une réponse par question, dans l'ordre ; jamais de raison
+}
 ```
+
+`Capabilities` n'accorde rien : c'est une image des politiques qui façonne l'interface. Une question exacte suit `CheckAccess` ; une question par préfixe est un majorant (`AllowsSomeUnder` : un `deny` qui couvre tout le préfixe l'emporte). Liste vide ou au-delà de 32, champ inconnu, ressource ou action vide ou de plus de 256 octets : `400` ; magasin des politiques en panne : `503` sans détail.
+
+Depuis ADR-0138, le certificat mTLS `workflow-service` est également autorisé à appeler `CheckAccess` pour vérifier le candidat N+1 : `resource=session-approve:account:{account_id}`, `action=session:approve`, `context.actor_user_id` égal à l'approbateur candidat. Cette vérification est indépendante de la relation hiérarchique ; le service refuse si la politique n'autorise pas explicitement l'action.
 
 ## 9. Flux MVP annoté au niveau RPC
 
@@ -579,6 +651,180 @@ sequenceDiagram
 
 ## 12. Proxy RDP/VNC / Gateway → Video Recorder — `VideoRecording`
 
-Le service gRPC est défini dans `proto/recording/v1/recording.proto`. `StreamVideoSegments` accepte un flux bidirectionnel de segments PNG ordonnés ; chaque acquittement est émis après chiffrement de l'objet, écriture S3-compatible et commit des métadonnées PostgreSQL. Seule l'identité mTLS `rdp-vnc-proxy` peut ingérer ou sonder `CheckReadiness`. Ce proxy n'est pas encore implémenté : aucune session RDP n'est actuellement enregistrée.
+Le service gRPC est défini dans `proto/recording/v1/recording.proto`. `StreamVideoSegments` accepte un flux bidirectionnel de segments ordonnés ; chaque acquittement est émis après chiffrement de l'objet, écriture S3-compatible et commit des métadonnées PostgreSQL. Une entrée a l'un de trois codecs. `png` est une image clé : `frame_data` est le PNG entier. `png-delta-v1` est une image partielle (ADR-0092) : `frame_data` est le message `FRAME_DELTA` du flux écran, tel que l'opérateur l'a reçu, de la séquence et de l'horodatage de cette image. `clipboard-text-v1` est un texte passé par le presse-papiers (ADR-0096 §4) : `frame_data` est le message `CLIPBOARD` du flux écran (type 5 : le sens, puis le texte en UTF-8, sans NUL, de 32 763 unités UTF-16 au plus), de la séquence et de l'horodatage de cette entrée ; il n'est pas une image, et une image partielle qui le suit s'applique à l'écran de l'image clé d'avant. Une image partielle sans image clé de même taille avant elle est refusée. Un segment qui contient un texte du presse-papiers est scellé au format 3 ; sinon, un segment qui contient une image partielle est scellé au format 2, et un segment d'images clés reste au format 1. Un segment ne s'ouvre que sous le format que ses entrées demandent. Seule l'identité mTLS `rdp-vnc-proxy` peut ingérer ou sonder `CheckReadiness` ; elle enregistre les sessions VNC, et RDP sauf si `RDP_ENABLED=false` (allumé par défaut depuis le 13 novembre 2026).
 
-`GetVideoSegment` est réservé à l'identité mTLS `api-gateway`. La Gateway ne transmet au Recorder que l'utilisateur et les rôles tirés du jeton vérifié. Le Recorder consulte Authorization (`recording:session:read`) et écrit `recording.read` à l'Audit Service avant de déchiffrer ou de servir un segment ; toute panne ou tout refus ferme la lecture. La route publique est `GET /sessions/{sessionId}/recording/video/segments/{firstSequence}` (voir `docs/api/rest/openapi.yaml`) ; le stockage objet et ses identifiants ne sont jamais exposés au navigateur.
+`GetVideoSegment` est réservé à l'identité mTLS `api-gateway`. La Gateway ne transmet au Recorder que l'utilisateur et les rôles tirés du jeton vérifié. Le Recorder consulte Authorization (`recording:session:read`) et écrit `recording.read` à l'Audit Service avant de déchiffrer ou de servir ; toute panne ou tout refus ferme la lecture. Une lecture sert, à partir de `first_sequence`, la suite de segments stockés sans trou, jusqu'à 600 images ou 4 Mio de données d'images, en une réponse de `first_sequence` à `last_sequence` (ADR-0093). Avec son enveloppe protobuf, cette réponse dépasse 4 Mio, la limite de réception par défaut de gRPC : un lecteur doit en accepter davantage (la Gateway reçoit jusqu'à 5 Mio). Chaque lecture écrit un seul événement d'audit, avec la plage dans ses détails, et vérifie chaque segment (un défaut refuse toute la réponse). La route publique est `GET /sessions/{sessionId}/recording/video/segments/{firstSequence}` (voir `docs/api/rest/openapi.yaml`) ; le stockage objet et ses identifiants ne sont jamais exposés au navigateur.
+
+`RecordVideoEvent` est réservé à l'identité mTLS `rdp-vnc-proxy`. Il accepte deux sortes de marqueurs, sur les protocoles `vnc`/`rdp` : `secret_injection_started` avec `source=vault` (un secret du Vault, sans empreinte), et, depuis ADR-0133, `secret_paste_started` avec `source=operator` (un mot de passe de l'opérateur : `paste_bytes` de 1 à 512, `paste_salt` 32 hexadécimaux, `paste_sha256` = SHA-256(sel ‖ texte) en 64 hexadécimaux, jamais le texte). Une contrainte de la table refuse tout autre mélange (`003_video_paste_events.sql`). `event_id` est une clé d'idempotence ; `occurred_at` est attribué par le Video Recorder. L'acquittement n'est renvoyé qu'après insertion PostgreSQL. Le marqueur ne contient aucun contenu, longueur, empreinte ou extrait du secret et ne consomme aucune séquence image. `video_recording_events` est append-only et ne porte volontairement pas de clé étrangère vers `video_recordings` : un marqueur peut être persisté avant la première image ou l’ouverture du flux vidéo.
+
+`GetVideoEvents` est réservé à l'identité mTLS `api-gateway`. La Gateway transmet l'utilisateur et les rôles du jeton vérifié ; le Recorder vérifie `recording:session:read` sur `recording:session:{id}` puis écrit `recording.read` avant chaque page, même vide. Les pages sont triées par `(occurred_at, event_id)` et utilisent un curseur opaque lié à la session, avec une limite maximale de 100. Route publique : `GET /sessions/{sessionId}/recording/video/events`. Le marqueur prouve une tentative, pas le succès de l'injection ; l'audit `session.secret_injected`/`session.secret_injection_failed` reste l'autorité pour le résultat.
+
+
+## 13. Contrats gRPC des agents — exception limitée à ADR-0050
+
+Les contrats d'agent sont définis séparément sous proto/agent/v1 :
+
+| Fichier | Contrat |
+|---|---|
+| agent_common.proto | Références et types communs |
+| enrollment.proto | Enrôlement initial et renouvellement du certificat |
+| control.proto | Flux bidirectionnel agent-initié, heartbeat et multiplexage TCP |
+| telemetry.proto | Ingestion séquencée et acquittée de télémétrie |
+
+**Portée de l'exception.** ADR-0103 propose gRPC/HTTP2 sous TLS 1.3/mTLS uniquement entre les agents externes et Agent Control/Agent Telemetry. Les RPC entre microservices OpenBastion restent HTTP/JSON sous mTLS (ADR-0050). Les contrats Protobuf ne font pas autorité sur l'identité : le SAN du certificat mTLS reste la seule identité agent. Les champs agent_id sont des assertions de cohérence.
+
+**Sécurité du contrat.** Les capacités sont des JWS EdDSA éphémères ; les destinations sont des IP littérales ; la taille applicative maximale d'une trame tunnel est 64 Kio ; la télémétrie utilise un oneof Protobuf de types d'observation fermés, bornés et versionnés, sans payload libre, secret ni contenu de session. Le serveur doit appliquer quotas, séquences, délais, backpressure et révocation.
+
+**État.** Les fichiers Protobuf sont des contrats proposés, pas du code généré ni un service déployable. Avant implémentation : ajouter la configuration Buf au dépôt, exécuter lint/breaking/generate en CI, vérifier les imports et figer les règles de compatibilité. Aucun changement du transport interservices existant n'est autorisé par cette exception.
+
+
+## 14. Authentication ↔ Session Broker — `MFAActionStepUp` (ADR-0097)
+
+Contrat Protobuf source : `proto/authentication/v1/action_step_up.proto`. Transport : HTTP/JSON sous mTLS (ADR-0050), avec les champs JSON `snake_case` de ces messages. Ces routes sont internes : aucune route Gateway/public ne les relaie.
+
+| Route interne | Appelant mTLS | Corps | Réponse |
+|---|---|---|---|
+| `POST /auth/v1/internal/action-step-up/start` | `session-broker` seulement | `context.actor_user_id` (identité humaine vérifiée par Gateway et transmise par Broker), `session_id`, `account_id`, `protocol`, `action` | `challenge`, `expires_in` (120 s), `factors`, options WebAuthn si disponible |
+| `POST /auth/v1/internal/action-step-up/verify` | `session-broker` seulement | même contexte complet + `challenge`, `factor`, puis `totp_code` ou `webauthn_response` | `grant`, `expires_in` (30 s) |
+| `POST /auth/v1/internal/action-step-up/consume` | `session-broker` seulement | même contexte complet + `grant` | `{"consumed": true}` si la consommation atomique réussit ; sinon refus |
+
+Les trois appels vérifient le même tuple utilisateur/session/compte/protocole/action. Le défi est aléatoire, conservé par SHA-256, valable 2 minutes et détruit après 5 échecs ou sa consommation. Le facteur autorisé dépend des facteurs enrôlés et des rôles stricts : TOTP est refusé pour un rôle strict, WebAuthn reste obligatoire. La réponse de vérification est un grant opaque à usage unique, non un JWT de connexion ; seule son empreinte est stockée et son usage doit être consommé atomiquement par le Broker. Les réponses portent `Cache-Control: no-store`.
+
+**Frontière de confiance :** l'identité humaine du contexte provient du jeton vérifié par la Gateway ; le certificat mTLS prouve que l'appelant est le Session Broker. Le Gateway, le proxy et le navigateur ne peuvent pas appeler directement ces routes. Le client mTLS Broker → Authentication et l'orchestration Broker sont branchés. Les routes publiques passent exclusivement par les deux endpoints Gateway décrits au §16 ; le Broker dérive compte/protocole/action de la session persistée et ne retourne jamais le grant.
+
+## 15. Session Broker → Proxy — injection d'un secret Vault (ADR-0097)
+
+Contrat Protobuf : `proto/proxy/v1/proxy_control.proto`, RPC `ProxyControl.InjectVaultSecret`. Implémentation actuelle : HTTP/JSON `POST /internal/v1/inject-vault-secret`, sous mTLS ; seul le certificat `session-broker` est autorisé. Le corps contient `session_id`, `account_id` et `vault_scope_token` (capacité à usage unique), jamais le credential ni le texte du secret. Le proxy échange ce scope directement avec Vault sous son identité mTLS propriétaire : `ssh-proxy` pour SSH, `rdp-vnc-proxy` pour VNC/RDP.
+
+Le SSH Proxy refuse si aucun shell interactif n'est enregistré, si plusieurs shells rendent la destination ambiguë, si le contexte de relay est annulé, si le credential n'est pas un mot de passe ou si le `TargetHost`/`TargetUser` du Vault ne correspond pas au shell. Il exécute audit préalable → marqueur Command Recorder acquitté → frappe directe dans le flux SSH → purge mémoire.
+
+Le proxy VNC/RDP applique la même séquence sur une session écran vivante, avec un `SecretTyper` qui partage le verrou d'entrée avec les frappes opérateur : keysyms Unicode RFB pour VNC et `TS_UNICODE_KEYBOARD_EVENT` UTF-16 pour RDP. Il vérifie la cible et l'utilisateur issus du Vault, écrit le marqueur Video Recorder `secret_injection_started` (source `vault`) et attend son accusé durable avant la frappe. Aucun presse-papiers n'est utilisé. Les deux routes internes sont réservées au seul certificat mTLS `session-broker` et n'acceptent que session, compte et scope à usage unique.
+
+Le pool utilise l'affinité déterministe amendée dans ADR-0046 : le même session ID et le même nom d'instance désignent le même proxy depuis toutes les répliques Broker. Pas de fallback si ce proxy est indisponible. Cette route interne est appelée par le Broker après le parcours step-up ; elle n'est jamais exposée directement par la Gateway. Les deux routes publiques de déclenchement et de preuve MFA sont décrites au §16. L'Admin UI est raccordée au parcours A pour les sessions actives SSH, VNC et RDP (ADR-0097 §12) ; elle déclenche le step-up et réalise TOTP ou la cérémonie WebAuthn, sans recevoir le credential, le grant ou le scope. Le client Video Recorder est raccordé à la transaction d’injection VNC/RDP ; le marqueur vidéo est acquitté avant la frappe.
+
+
+## 15 bis. Session Broker → Proxy écran — autorisation d'une saisie de l'opérateur (ADR-0133)
+
+Contrat Protobuf : `proto/proxy/v1/proxy_control.proto`, RPC `ProxyControl.AuthorizePaste`. Implémentation actuelle : HTTP/JSON `POST /internal/v1/authorize-paste`, sous mTLS ; seul le certificat `session-broker` est autorisé. Le corps contient `session_id`, `account_id`, `paste_token` (32 octets en hexadécimal, à usage unique) et `ttl_seconds` (1 à 60), jamais le texte : un champ de plus est refusé. Le proxy garde le jeton pour la session écran vivante (`404` sinon) ; un jeton déjà connu, mal formé ou une durée hors bornes est refusé (`400`) ; sans auditeur, la route répond `503`.
+
+Le Broker n'appelle cette route qu'au bout du parcours public `POST /sessions/{id}/secret-paste-step-up` puis `POST /sessions/{id}/secret-paste` (le second facteur, la session et le droit `secret:paste` relus, le grant consommé), et il rend le même jeton au navigateur après l'audit `session.secret_paste_authorized`.
+
+Le mot de passe arrive ensuite par le flux d'écran, chiffré pour le proxy (message client `InputPaste`) : clé ECDH P-256 éphémère de la session publiée dans le `HELLO` (drapeau `HelloPaste`), clé éphémère du navigateur, HKDF-SHA-256 salé par le jeton et lié aux deux clés publiques, AES-256-GCM avec session, jeton et protocole comme données associées. Le proxy prend le jeton **avant** de déchiffrer (un chiffré qui ne s'ouvre pas le brûle), puis suit le chemin commun d'ADR-0097 : bornes (128 caractères, une ligne, sans caractère de contrôle), audit `session.secret_paste_started`, marqueur vidéo `secret_paste_started` avec l'empreinte salée, frappe, audit du résultat. Un refus (pas de jeton, chiffré qui ne s'ouvre pas, texte hors bornes) est audité `session.secret_paste_refused`, et la session continue ; un `InputPaste` mal formé, ou envoyé à une session qui n'en prend pas, rompt le contrat et la termine.
+
+## 16. API Gateway → Session Broker — parcours public d'injection Vault (ADR-0097)
+
+La Gateway expose deux routes bearer-authentifiées, avec réponses `Cache-Control: no-store` et le même seau de débit que les autres actions de session (ADR-0016). Elles ne relaient jamais les routes Authentication internes et ne transportent aucun secret cible.
+
+| Route publique | Requête | Réponse |
+|---|---|---|
+| `POST /sessions/{sessionId}/secret-injection-step-up` | Corps vide ; acteur et rôles dérivés du bearer token | Challenge opaque, expiration 120 s, facteurs admissibles et options WebAuthn ; aucun grant ni scope |
+| `POST /sessions/{sessionId}/secret-injection` | `challenge`, `factor` et preuve `totp_code` ou `webauthn_response` ; champs inconnus refusés | `204 No Content` après confirmation du proxy ; aucun identifiant de compte, credential, grant ou scope |
+
+La Gateway reconstruit `callerId` et `actorRoles` à partir du jeton vérifié ; les champs fournis par le navigateur ne sont jamais utilisés comme identité. Le Broker vérifie le propriétaire, l'état actif, l'expiration, l'autorisation exacte et le protocole de la session ; il récupère compte/protocole depuis son stockage et fixe l'action à `secret:inject`. Le challenge MFA et le grant sont liés à ce tuple complet.
+
+**Limites de disponibilité fonctionnelle :** le flux A est câblé pour SSH, VNC et RDP, et l'Admin UI le consomme depuis le détail d'une session active. Pour SSH, la validation de bout en bout existe depuis ADR-0134 : OpenSSH réel, Admin UI dans Chrome avec l'authentificateur WebAuthn virtuel, processus réels (`TestADR0134_OpenSSHAndAWebAuthnStepUpInARealBrowser`) ; le parcours VNC a été éprouvé contre TigerVNC réel, tandis que la réception Unicode RDP reste à confirmer sur les cibles Windows en CI. Le parcours B (le mot de passe de l'opérateur, chiffré dans le navigateur pour le proxy écran) est le contrat d'ADR-0133 : `ProxyControl.AuthorizePaste` ci-dessus, et le message `InputPaste` du flux d'écran. Voir `docs/api/rest/openapi.yaml`, `docs/security/secret-injection-step-up-contract.md` et ADR-0134 pour le parcours SSH depuis un client standard.
+
+
+## Lectures internes des alertes de session
+
+Les routes HTTP/JSON sous mTLS sont documentées dans `docs/api/internal/audit-service.md` ; aucun RPC Protobuf n’est ajouté (ADR-0050, ADR-0117/0122).
+
+## 17. API Gateway / Session Broker → Workflow Service — `ApprovalWorkflow` (ADR-0138)
+
+Contrat Protobuf : `proto/workflow/v1/approval_workflow.proto`. **Le transport reste HTTP/JSON sous mTLS**, conformément à ADR-0050 ; les méthodes Protobuf nomment et typent les messages, elles ne créent pas un serveur gRPC.
+
+| Route HTTP/JSON | Appelant mTLS | Méthode de contrat | Permission / identité |
+|---|---|---|---|
+| `GET /internal/v1/approval-hierarchy` | `api-gateway` | `ListHierarchy` | `approval-hierarchy:read` sur `approval-hierarchy:all` |
+| `GET /internal/v1/approval-hierarchy/users/{user_id}/manager` | `api-gateway` | `GetManager` | Lecture autorisée en façade Gateway |
+| `GET /internal/v1/approval-hierarchy/users/{manager_user_id}/reports` | `api-gateway` | `ListDirectReports` | `approval-hierarchy:read` contrôlé en façade |
+| `PUT /internal/v1/approval-hierarchy/users/{user_id}/manager` | `api-gateway` | `SetManager` | `approval-hierarchy:manage`, révision attendue |
+| `DELETE /internal/v1/approval-hierarchy/users/{user_id}/manager` | `api-gateway` | `DeleteManager` | `approval-hierarchy:manage`, révision attendue |
+| `POST /internal/v1/approval-requests` | `session-broker` | `CreateApprovalRequest` | Worker système ; demandeur recopié depuis la session Broker durable, idempotence par session |
+| `GET /internal/v1/approval-requests/{request_id}` | `session-broker` | `GetApprovalRequest` | Lecture de la demande référencée par la session |
+| `GET /internal/v1/approval-requests?actor_user_id=&actor_roles=&page=&page_size=` | `session-broker` | `ListPendingApprovals` | Acteur transmis dans le contexte HTTP ; rôles relus par Workflow dans Authentication |
+| `POST /internal/v1/approval-requests/{request_id}/approve` | `session-broker` | `ApproveRequest` | Approver snapshot + Authorization + audit préalable |
+| `POST /internal/v1/approval-requests/{request_id}/reject` | `session-broker` | `RejectRequest` | Même séparation des tâches et autorité que l'approbation |
+| `POST /internal/v1/approval-requests/{request_id}/cancel` | `session-broker` | `CancelRequest` | Compensation/annulation explicitement attribuée au Broker |
+
+Les champs internes sont `snake_case`. `RequestContext` est reconstruit par le service récepteur depuis l'identité mTLS et les informations d'acteur authentifiées ; le `calling_service_id` n'est jamais cru depuis le JSON. La hiérarchie ne référence pas directement la base Authentication : le Workflow Service valide les utilisateurs actifs par son interface mTLS. Le Session Broker persiste la session et `session_workflow_outbox` dans une seule transaction, après l'audit préalable et le plafond partagé ADR-0013/0067 ; le worker livre l'outbox au moins une fois. Les décisions sont des CAS sur `status=pending` et `revision`; une répétition identique du même acteur est idempotente, une décision opposée est un conflit. L'approbateur est résolu une seule fois à la création et accompagné de `hierarchy_revision` ; il n'est jamais recalculé pour une demande existante.
+
+Les listes sont bornées à 100 éléments et ne renvoient que les demandes que l'acteur peut décider maintenant. Une erreur Authentication, Authorization, Audit ou PostgreSQL produit une erreur globale, jamais une page partielle. Les routes internes sont enregistrées dans `CallerRules()` avec refus par défaut ; les tests couvrent les appelants autorisés, les appelants interdits et les routes inconnues.
+
+
+## 18. Workflow Service → Authentication Service — `UserDirectory` (ADR-0138)
+
+Contrat Protobuf : `proto/authentication/v1/user_directory.proto`. Transport HTTP/JSON sous mTLS (ADR-0050), route `GET /auth/v1/internal/users/{user_id}/authorization-context`, appelable par le seul certificat `workflow-service`. La réponse porte `user_id`, `exists`, `active` et les rôles actuels. Elle ne contient aucun nom, profil, attribut d'annuaire ou secret. `active` est dérivé de `disabled_at IS NULL` ; les rôles sont transmis à Authorization dans le `RequestContext` du candidat. Le Workflow Service relit cet état à la création, à la liste et à la décision afin qu'un JWT ancien ou une relation hiérarchique ne suffise jamais à autoriser une action.
+
+**État de livraison** : la migration Authentication 010 et `domain.User` exposent `disabled_at` ; la route `UserDirectory` retourne uniquement l'existence, l'état actif et les rôles actuels. Le certificat `workflow-service` est explicitement autorisé par `CallerRules()` d'Authentication, et les tests couvrent l'identité autorisée, les refus et les réponses bornées. Aucun accès SQL inter-service.
+
+## 19. API Gateway → Password Vault — catalogue d'un opérateur (ADR-0161)
+
+Transport HTTP/JSON sous mTLS, sans message Protobuf. Route : `GET /vault/v1/usable-accounts?actorRoles=…`, appelable par le seul certificat `api-gateway`.
+
+- **Paramètres** : `actorRoles` seul (les rôles du jeton que la Gateway a vérifié, séparés par des virgules). Tout autre paramètre, ou `actorRoles` répété, donne `400`.
+- **Ce que fait le Vault** :
+  - il lit au plus 5 000 comptes actifs (`ActiveSummaries`, quatre colonnes) ;
+  - il demande à l'Authorization Service, par lots de 100 (`POST /authz/v1/capabilities`, § 8), la décision exacte `session:create` sur `vault:account:{id}` ;
+  - il garde les comptes accordés, dans l'ordre des identifiants, 500 au plus.
+- **Réponse `200`** : `{"accounts":[{"id","name","protocol","approvalRequired"}],"truncated":bool}`, `Cache-Control: no-store`. Le type `domain.AccountSummary` ne porte rien d'autre : ni cible, ni identifiant de connexion, ni épinglage.
+- **`422 too_many_accounts`** : plus de 5 000 comptes actifs.
+- **`503`** : l'Authorization Service a échoué ou n'a pas rendu une décision par question. Aucune liste partielle.
+- **Mesure** (PostgreSQL 16 local, Authorization Service réel, 4 992 comptes actifs) : un rôle qui n'a droit qu'à 10 comptes, pour qui chaque compte est demandé (50 lots), attend de 181 à 298 ms, et 1,42 s au premier appel. Un rôle qui a droit à tous s'arrête à 500 comptes, en moins de 125 ms.
+
+## 20. API Gateway → Authentication Service — profil d'un utilisateur (ADR-0163)
+
+Transport HTTP/JSON sous mTLS, sans message Protobuf. Route : `GET /auth/v1/internal/users/{user_id}/profile`, appelable par le seul certificat `api-gateway`, qui y met le `sub` du jeton vérifié. Aucun paramètre de requête n'est accepté (`400`).
+
+- **Compte actif** : `user_id`, `exists: true`, `active: true`, `username`, `display_name`, `identity_source` (`local`, `oidc`, `ldap`), `roles` (liste, même vide), et `mfa` :
+  - `totp` : un secret TOTP est enregistré ou non ;
+  - `security_keys` : pour chaque clé, `created_at` et, si elle a déjà signé une connexion, `last_used_at`, de la plus ancienne à la plus récente.
+- **Compte inconnu ou désactivé** : `user_id`, `exists`, `active`, et rien d'autre. La Gateway répond alors `401`.
+- **Jamais** : hash de mot de passe, secret TOTP, sujet ou fournisseur externe, identifiant ou clé publique d'une clé de sécurité.
+- **Base indisponible** (utilisateurs, TOTP ou clés) : `503`, jamais un profil partiel. `Cache-Control: no-store` sur chaque réponse.
+
+La Gateway relit la réponse strictement (champs inconnus refusés, `user_id` égal au `sub`, chaînes de 1 Kio et 256 rôles au plus, 16 clés au plus) ; tout écart donne `503`. Elle sert `GET /me/profile` (`openapi.yaml`, `getMyProfile`).
+
+## 21. API Gateway → Authentication Service — moyens de connexion d'un utilisateur (ADR-0175)
+
+Transport HTTP/JSON sous mTLS, sans message Protobuf. Deux routes, appelables par le seul certificat `api-gateway`, qui y met le `sub` du jeton vérifié. Aucun paramètre de requête n'est accepté (`400`). `Cache-Control: no-store` sur chaque réponse.
+
+- **`GET /auth/v1/internal/users/{user_id}/devices`** :
+  - compte actif : `user_id`, `exists: true`, `active: true`, `devices` (liste, même vide), de la plus ancienne à la plus récente ; chaque entrée : `id` (opaque : `k_` et 22 caractères base64url, empreinte SHA-256 de l'identifiant de la clé), `kind` (`security-key` ou `passkey`, ADR-0176), `backup_eligible` et `backed_up` (les drapeaux BE et BS de la clé, toujours présents), `name` (64 caractères au plus, `""` s'il n'a pas été donné), `created_at` et, si la clé a déjà signé une connexion, `last_used_at` ;
+  - compte inconnu ou désactivé : `user_id`, `exists`, `active`, et rien d'autre ; la Gateway répond alors `401` ;
+  - `recovery_codes` (ADR-0177) : `{remaining, created_at}`, présent seulement quand `MFA_RECOVERY_CODES=on` et que le compte a déjà généré des codes ; jamais un code ni une empreinte ;
+  - jamais : identifiant ni clé publique d'une clé, compteur de signatures ;
+  - base indisponible : `503`, jamais une liste partielle.
+- **`PATCH /auth/v1/internal/users/{user_id}/devices/{device_id}`** `{"name": "…"}` (seul champ, 4 Kio au plus) : `204` ; `400` nom hors bornes (après NFC et retrait des espaces des deux bouts : 1 à 64 caractères, ni `Cc`, ni `Cf`, ni `Zl`, ni `Zp`) ; `404` clé inconnue, d'un autre compte, ou compte inconnu ou désactivé ; `503` audit indisponible (`auth.device_renamed` est écrit avant le renommage) ou base indisponible.
+
+La Gateway relit la réponse du `GET` strictement (champs inconnus refusés, `user_id` égal au `sub`, `kind` connu, `backup_eligible` et `backed_up` présents, `backed_up` jamais vrai sans `backup_eligible`, identifiant de la bonne forme et unique, nom de 64 caractères au plus, 32 entrées au plus, `recovery_codes.remaining` de 0 à 10 et `created_at` présent) ; tout écart donne `503`. Elle sert `GET /auth/me/devices` et `PATCH /auth/me/devices/{deviceId}` (`openapi.yaml`).
+
+## 22. API Gateway → Authentication Service — orientation d'un identifiant par son domaine (ADR-0180)
+
+Transport HTTP/JSON sous mTLS, sans message Protobuf. **`POST /auth/v1/discover`**, appelable par le seul certificat `api-gateway`.
+
+- Requête : `{"identifier": "…", "application": "admin-ui" | "user-portal"}` (`application` facultatif, `admin-ui` par défaut ; 4 Kio au plus). La Gateway reconstruit ce corps avec ces deux champs seulement.
+- Réponse `200`, `Cache-Control: no-store` : `{"method": "oidc", "provider": "<id>"}` (le champ `provider` est présent, même `""` pour le fournisseur des variables `OIDC_*`) ou `{"method": "password"}` (sans `provider`).
+- `400` : identifiant de plus de 256 octets, application inconnue, corps illisible.
+- Aucune base n'est lue (la méthode ne prend pas de contexte), rien n'est écrit au journal ni à l'audit.
+
+La Gateway relit la réponse strictement (champs inconnus refusés ; `password` sans fournisseur ; `oidc` avec un fournisseur de 0 à 32 caractères `[a-z0-9-]`) ; tout écart donne `503`. Elle sert `POST /auth/discover` (`openapi.yaml`). `POST /auth/v1/oidc/start` prend en plus `loginHint` (256 octets au plus, sans caractère de contrôle ; `400` sinon), transmis au fournisseur comme `login_hint`.
+
+## 23. API Gateway → Authentication Service — codes de récupération (ADR-0177)
+
+Transport HTTP/JSON sous mTLS, sans message Protobuf. Deux routes internes, appelables par le seul certificat `api-gateway`, qui y met le `sub` du jeton vérifié ; une route de connexion, appelable comme les autres étapes du second facteur. Aucun paramètre de requête n'est accepté (`400`). `Cache-Control: no-store` sur chaque réponse.
+
+- **`POST /auth/v1/internal/users/{user_id}/recovery-codes/start`** (aucun corps lu) : `200` `{challenge, expires_in, factors, webauthn}` — `factors` ne contient que `totp` ou `webauthn`, ceux que le compte détient ; `webauthn` (les options de `navigator.credentials.get`) seulement s'il a une clé. Le défi est de type `recovery_codes`, lié au compte, 5 minutes et 5 essais. `404` fonction désactivée ; `409` rôle strict ou aucun facteur ; `401` compte inconnu ou désactivé ; `503` base indisponible.
+- **`POST /auth/v1/internal/users/{user_id}/recovery-codes`** `{challenge, code}` ou `{challenge, credential}` (champs inconnus refusés, 64 Kio au plus) : `200` `{codes}` — dix codes, chacun `XXXX-XXXX-XXXX-XXXX` en base32 de Crockford. `401` preuve refusée (défi inconnu, expiré, épuisé, d'un autre compte — celui-ci sans compter d'essai —, code ou signature faux) ; `429` compte verrouillé (ADR-0181, espace `recovery-proof`) ; `404`, `409` comme ci-dessus ; `503` audit (`auth.recovery_codes_generated`, écrit avant le remplacement) ou base indisponible.
+- **`POST /auth/v1/mfa/recovery/verify`** `{challenge, code}` : le défi d'une connexion (`required`) ; `200` le jeton ; `401` code faux ou déjà utilisé, rôle strict ; `404` fonction désactivée ; `429` identifiant verrouillé ; `503` audit (`auth.login_recovery_code`, avec `recovery_codes_remaining`) ou base indisponible.
+
+La Gateway relit les réponses strictement (champs inconnus refusés ; preuve : défi de 1 à 128 octets, `expires_in` de 1 à 600, un ou deux facteurs distincts parmi `totp` et `webauthn`, `webauthn` objet ; codes : exactement dix, distincts, de la bonne forme) ; tout écart donne `503`. Elle traduit un `401` des deux routes internes en `403` : le jeton était bon, et la page ne doit pas le prendre pour une connexion à refaire. Elle sert `POST /auth/me/recovery-codes/start`, `POST /auth/me/recovery-codes` et `POST /auth/mfa/recovery/verify` (`openapi.yaml`).
+
+## 24. API Gateway → Authentication Service — connexion par passkey (ADR-0176)
+
+Transport HTTP/JSON sous mTLS, sans message Protobuf. Deux routes, appelables par le seul certificat `api-gateway`, dans le budget de connexion par adresse de la Gateway. Les deux refusent un champ inconnu (`400`) et 16 Kio au-delà. `404` quand `WEBAUTHN_PASSKEY_LOGIN` n'est pas `on`.
+
+- **`POST /auth/v1/passkey/start`** `{}` : `200` `{challenge, expiresIn, webauthn}`, `Cache-Control: no-store` — `webauthn` sont les options de `navigator.credentials.get`, sans `allowCredentials`, avec `userVerification: required`. Le défi (seule son empreinte SHA-256 est gardée, table `passkey_challenges`) n'est lié à aucun compte, vaut 5 minutes et sert une fois. `503` `Retry-After: 60` quand 10 000 connexions sont déjà en cours.
+- **`POST /auth/v1/passkey/verify`** `{challenge, credential}` : `200` le jeton (`{accessToken, expiresIn}`, comme les autres étapes de connexion) ; `401` tout refus, toujours le même corps (`the passkey was refused`) : défi inconnu, expiré ou déjà pris, assertion qui ne vérifie pas (origine, `rpId`, signature, compteur), drapeaux UP ou UV absents, clé inconnue ou de genre `security-key`, `userHandle` d'un autre compte, clone, compte désactivé, compte OIDC, compte d'annuaire absent, désactivé ou sans groupe qui donne un rôle ; `503` audit indisponible (`auth.login_passkey` est écrit avant le jeton), base ou annuaire indisponible.
+
+La Gateway reconstruit les corps : rien pour `start`, `challenge` (chaîne) et `credential` (objet JSON) pour `verify` ; elle relaie la réponse telle quelle. Elle sert `POST /auth/passkey/start` et `POST /auth/passkey/verify` (`openapi.yaml`). Les deux étapes de l'enrôlement (`/auth/v1/mfa/enroll`, `/auth/v1/mfa/webauthn/keys/add`) lisent en plus `kind` (`security-key` par défaut, ou `passkey`), relayé par la Gateway.

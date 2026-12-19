@@ -1,10 +1,46 @@
 # ADR-0071 — Le proxy RDP/VNC termine la cible en Go pur et sert un flux écran acquitté
 
-**Statut** `Accepté`, **mise en œuvre en cours** (validation contre une cible Windows réelle à réaliser) · 2 novembre 2026 · amende ADR-0069 (règles 1, 2 et 6) ; la contrainte TLS de production est précisée au §3 selon l'autorisation explicite de développement seulement
+**Statut** `Accepté`, **mis en œuvre** (VNC et RDP, ce dernier ouvert par défaut depuis le 13 novembre 2026, ADR-0088 ; validé contre cinq cibles Windows en CI ; écarts restants listés dans « État au 13 novembre 2026 ») · 2 novembre 2026 · amende ADR-0069 (règles 1, 2 et 6) ; la contrainte TLS de production est précisée au §3 selon l'autorisation explicite de développement seulement
 
 Le dépôt applique « concevoir avant de coder » : aucun code de proxy RDP/VNC n'est écrit tant que cet ADR n'est pas accepté.
 
-## Reste à valider : une cible Windows réelle — 6 novembre 2026
+## État au 13 novembre 2026
+
+Ce qui suit résume l'état réel. Les sections suivantes gardent l'historique, daté, et ne se lisent plus comme un état courant.
+
+**Tenu.**
+- **VNC est livré.** Il est éprouvé de bout en bout contre TigerVNC (incrément 67).
+- **RDP ouvre une session complète contre Windows**, sur cinq cibles en CI (`windows-rdp.yml`) : Windows Server 2019 et 2022, 16 et 32 bpp, session console, clavier fr-FR. La validation passe par NLA, les refus du §3, l'ouverture de session par les identifiants délégués, l'écran fidèle, la saisie QWERTY et AZERTY, la reprise de session et les fragments Fast-Path. L'enregistrement est relu à l'octet près.
+- **Exposition.** RDP est ouvert aux opérateurs par la route écran, par défaut depuis le 13 novembre 2026 (`RDP_ENABLED`, ADR-0088). Le texte est lisible par bitmaps, sans cache de glyphes (ADR-0089). Le client décode 15 et 16 bpp (ADR-0086).
+- **Ajouts éprouvés dans un navigateur sans interface contre les cinq cibles** :
+  - le pointeur dessiné dans l'image (ADR-0091) ;
+  - les images partielles (ADR-0092) ;
+  - la relecture par plages (ADR-0093) ;
+  - les canaux virtuels et le redimensionnement (ADR-0095) ;
+  - le presse-papiers texte (ADR-0096).
+- **Mesuré** (ADR-0090, lot A) : le débit, l'encodage, l'acquittement jusqu'à 50 sessions, avec et sans S3, et la mémoire.
+
+**Amendé par la suite.** Le §14 refusait par principe le presse-papiers et tout canal virtuel. ADR-0095 ouvre `drdynvc` et le seul contrôle d'affichage, sur une liste fermée. ADR-0096 ouvre `cliprdr` pour le texte seul, chaque sens selon son droit, enregistré et audité, derrière `SCREEN_CLIPBOARD`, allumé par défaut depuis le 13 novembre 2026, chaque sens refusé tant qu'une politique ne l'accorde pas. Le reste du §14 tient.
+
+**Écarts restants.**
+| Écart | État |
+|---|---|
+| Refus intermittent de Windows en CI | **Deux cas distincts, mesurés le 13 novembre sur 255 jobs** (`NOTES_SANDBOX.md`).<br>**À l'ouverture** (4 jobs sur 205 avant la PR #158, 0 sur 50 après) : cause établie. Le certificat épinglé prend effet avant la fin du redémarrage des services Bureau à distance ; depuis #158, le test attend en plus le marqueur `rdp-ready.txt`, et cette attente s'est produite 2 fois sur 50. Clos.<br>**En cours de job** (3 jobs sur 40 entre le 11 novembre, 20:15, et le 12 novembre, 09:30 UTC ; 0 sur 165 depuis, la mesure tournant dans chacun) : la machine Windows cesse de répondre jusqu'à la fin du job. Plus aucune réponse X.224, et l'export de ses journaux s'arrête, sans redémarrage. Cause non établie. **Reproduit le 13 novembre 2026 à 18:44 UTC** (2022 en 32 bpp, PR #185) : même schéma, la mesure `whole-frames` passe, le dernier export de Windows tombe 31 s avant `partial-frames`, qui ne reçoit plus d'image, même au repos, puis plus aucune réponse X.224. Les quatre occurrences surviennent toutes pendant `TestRDPWindows_Measure` ou juste après. Il faut capturer l'écran de la machine (console de QEMU) au moment de la perte. |
+| Réactivation (`Deactivate All`) | Mise en œuvre, éprouvée contre FreeRDP seulement ; jamais envoyée par Windows, aucun déclencheur connu. |
+| Mises à jour non graphiques | En partie : la liste reste fermée, et le reste est refusé. |
+| Licence RDS | Personal Terminal Server seulement. Ni émission, ni mise à niveau, ni Platform Challenge, ni certificats propriétaires anciens. Proposition : [ADR-0099](0099-la-licence-rds-complete-est-geree-sans-consommer-une-cal-par-connexion.md). |
+| Authentification | NTLM seulement. Kerberos, `mechListMIC`, carte à puce et Remote Guard sont refusés. Proposition : [ADR-0100](0100-credssp-accepte-kerberos-a-cote-de-ntlmv2-pour-les-domaines-sans-ntlm.md). |
+| Rendu | ~~Ordres graphiques partiels, sans RDPGFX~~ : le pipeline graphique est allumé par défaut depuis le 20 novembre 2026 (`SCREEN_RDPGFX`, [ADR-0101](0101-le-proxy-rdp-annonce-le-pipeline-graphique-avec-des-codecs-sans-perte.md)). Il décode ClearCodec, NSCodec et RemoteFX progressif, à 32 bpp sans stratégie côté cible, et il est éprouvé dans un vrai navigateur contre les cinq cibles Windows de la CI, relecture comprise. Une cible qui le refuse reste sur l'ancien chemin bitmap et ses ordres graphiques partiels. Planar est refusé tant qu'aucune cible ne l'envoie. |
+| Bornes | Fragment TPKT plafonné à 16 383 octets, Share Data à 65 535. Une image de plus de 4 Mio termine la session en `recording_lost`, sans découpage en tuiles. |
+| Clavier | ~~La touche Windows seule n'ouvre pas le menu Démarrer~~ : corrigé le 13 novembre 2026 (PR #180). Le Client Info ne posait pas `INFO_ENABLEWINDOWSKEY`. Rouge d'abord sur les cinq cibles (la touche Windows changeait 0,0 % de l'écran, Ctrl+Échap 41 à 42 %), puis 41 à 52 % une fois le drapeau posé ; menu ouvert sur la capture fr-FR. |
+| Refus | ~~Un mot de passe refusé par la cible se dit `target_unreachable`~~ : code `target_auth_failed` depuis le 13 novembre 2026, sur décision du propriétaire. En RDP, un statut NTSTATUS de refus des identifiants (0xC000006D, 0xC000006A et six autres) ; en VNC, l'échec d'authentification. L'événement `session.target_auth_failed` est audité. Contre Windows, le mauvais mot de passe de `TestRDPWindows_CredSSP` est désormais reconnu comme tel. |
+| VNC | RealVNC refusé (RFB 5.0) ; ni redimensionnement, ni presse-papiers. |
+| Exploitation | Budget d'entrée compté par instance du proxy. ~~`up --wait` ne vérifie ni le Video Recorder ni le proxy d'écran~~ : fait le 13 novembre 2026, par leur sous-commande `probe` (ADR-0072). S3 sous TLS mesuré le 13 novembre 2026 sur le même hôte (ADR-0090, lot A : 0 à 50 ms de plus en médiane pour une image clé, queue jusqu'à 1,5 s à 10 sessions) ; restent le mTLS du compose et un S3 distant, à mesurer sur la cible de déploiement. |
+| Accessibilité | L'image reste illisible à un lecteur d'écran : c'est une image. **Corrigé le 13 novembre 2026** : le piège clavier (WCAG 2.1.2), puisque l'écran captait toutes les touches, Tab compris, sans sortie. Ctrl+Alt+Maj+Échap rend désormais le clavier à la page, sans envoyer Échap et en relâchant tout sur la cible. L'écran se présente comme une application (« écran distant »), avec une description qui dit comment saisir, comment sortir, et que le texte de la cible se lit par le panneau Presse-papiers. |
+
+**Décisions du propriétaire** : `RDP_ENABLED` et `SCREEN_CLIPBOARD` allumés par défaut le 13 novembre 2026 (ADR-0088, ADR-0096 §7). ADR-0099 (licence RDS, B puis A), ADR-0100 (Kerberos par une bibliothèque éprouvée, sous la policy des dépendances) et ADR-0101 (RDPGFX sans perte, derrière un interrupteur éteint) acceptés le même jour. En attente : le statut d'ADR-0090.
+
+## Validation contre une cible Windows réelle — historique, 6 au 8 novembre 2026
 
 **État au 8 novembre 2026** (passages CI #13 à #43, détaillés plus bas ; ADR-0086 pour la profondeur) :
 
@@ -153,7 +189,7 @@ Une seule version (`openbastion.screen.v1`). Trame serveur → client :
 | Octet | Champ | Valeur |
 |---|---|---|
 | 0 | version | `1` |
-| 1 | type | `1` FRAME, `2` HELLO, `3` END |
+| 1 | type | `1` FRAME, `2` HELLO, `3` END, `4` FRAME_DELTA (image partielle, ADR-0092) |
 | 2–3 | drapeaux | `0` |
 | 4–11 | séquence | `uint64`, croissante, à partir de 1 |
 | 12–19 | horodatage | `int64` Unix nanosecondes, UTC |
@@ -162,7 +198,7 @@ Une seule version (`openbastion.screen.v1`). Trame serveur → client :
 | 28–31 | longueur PNG | `uint32`, ≤ 4 194 304 |
 | 32… | PNG | octets acquittés par le recorder |
 
-`HELLO` est le préambule de contrôle de séquence `0` ; les `FRAME` commencent à `1` et sont strictement croissants ; `END` utilise le prochain numéro après la dernière frame acquittée (ou `1` si aucune frame n'a été envoyée). `HELLO` porte en plus le protocole (`u8` : `1` RDP, `2` VNC), un octet réservé, l'échéance de session (`u64`, Unix), la longueur de l'identifiant (`u32`) et l'identifiant de session. `END` porte un code stable (`u16`, voir §12), la longueur du texte (`u16`) et un texte UTF-8 de 200 octets au plus, jamais une cause interne.
+`FRAME_DELTA` (ADR-0092) partage la séquence des `FRAME` et porte, à la place du PNG, un nombre de rectangles (`u16`, 1 à 64), puis pour chacun `x`, `y`, largeur, hauteur et longueur du PNG (`u32` chacun) et le PNG du rectangle ; le tout est contenu dans l'image et tient en 4 Mio. Il s'applique à l'image de séquence précédente, et à elle seule. `HELLO` est le préambule de contrôle de séquence `0` ; les `FRAME` commencent à `1` et sont strictement croissants ; `END` utilise le prochain numéro après la dernière frame acquittée (ou `1` si aucune frame n'a été envoyée). `HELLO` porte en plus le protocole (`u8` : `1` RDP, `2` VNC), un octet de drapeaux (bit 0 : le pointeur est dessiné dans les images, ADR-0091 ; les autres bits sont réservés à zéro, et un bit réservé posé ferme la session), l'échéance de session (`u64`, Unix), la longueur de l'identifiant (`u32`) et l'identifiant de session. `END` porte un code stable (`u16`, voir §12), la longueur du texte (`u16`) et un texte UTF-8 de 200 octets au plus, jamais une cause interne.
 
 Entrée client → serveur, message fixe de 16 octets : version, type (`1` KEY, `2` POINTER, `3` RELEASE_ALL), drapeaux (`KEY` : appui/relâchement), `keysym` X11, scancode PS/2 set 1, coordonnées, boutons, molette. Tout message de plus de 64 octets, tout type inconnu, toute coordonnée hors trame, tout bouton hors masque, toute touche hors table **ferme la session** — l'entrée n'est jamais interprétée « au mieux ».
 
@@ -239,7 +275,7 @@ Le relais écran (dans `proxycore`) : image → `Record` (bloque jusqu'à l'acqu
 
 ### 12. Refus : codes stables, aucune cause interne
 
-Avant le WebSocket, `connect` répond `409`/`503` selon ADR-0042. Après le WebSocket, `END` porte l'un de ces codes : `session_ended`, `pin_missing`, `pin_mismatch`, `tls_required`, `nla_required`, `protocol_version_unsupported`, `codec_unsupported`, `recording_unavailable`, `recording_lost`, `ticket_invalid`, `input_invalid`, `session_expired`, `session_revoked`, `target_unreachable`. Le texte est court, stable, sans adresse, sans nom interne, sans cause de panne.
+Avant le WebSocket, `connect` répond `409`/`503` selon ADR-0042. Après le WebSocket, `END` porte l'un de ces codes : `session_ended`, `pin_missing`, `pin_mismatch`, `tls_required`, `nla_required`, `protocol_version_unsupported`, `codec_unsupported`, `recording_unavailable`, `recording_lost`, `ticket_invalid`, `input_invalid`, `session_expired`, `session_revoked`, `target_unreachable`, depuis le 13 novembre 2026 `target_auth_failed` (code 14 : la cible a refusé les identifiants du compte, sur décision du propriétaire, audité `session.target_auth_failed`), et depuis le 21 novembre 2026 `kerberos_failed` (code 15, ADR-0100 : un compte en Kerberos n'a pas pu s'authentifier — KDC injoignable, ticket refusé par la cible, nom épinglé qui ne permet pas de ticket —, sans repli vers NTLM ; un refus d'identifiants reste `target_auth_failed`). Le texte est court, stable, sans adresse, sans nom interne, sans cause de panne.
 
 ### 13. Dépendances : deux ajouts, soumis à la policy
 
@@ -250,7 +286,7 @@ Avant le WebSocket, `connect` répond `409`/`503` selon ADR-0042. Après le WebS
 
 ### 14. Ce qui est refusé par principe
 
-RDP sans NLA, TLS seul ou sécurité standard ; VNC sans VeNCrypt/X.509 ; pin absent ou différent ; recorder indisponible ou en retard d'acquittement ; break-glass pour un écran ; presse-papiers, audio, lecteurs, imprimantes, cartes à puce, caméra, multi-moniteurs ; RemoteFX/EGFX ; client RDP/VNC externe ; image > 4 Mio ou > 16 777 216 px ; tout PDU, encodage ou ordre hors du sous-ensemble annoncé ; toute session non révocable (`proxycore.LiveSessions` absent).
+RDP sans NLA, TLS seul ou sécurité standard ; VNC sans VeNCrypt/X.509 ; pin absent ou différent ; recorder indisponible ou en retard d'acquittement ; break-glass pour un écran ; presse-papiers (amendé par ADR-0096 : le texte RDP, chaque sens selon son droit, enregistré et audité, derrière `SCREEN_CLIPBOARD`), audio, lecteurs, imprimantes, cartes à puce, caméra, multi-moniteurs ; RemoteFX/EGFX ; tout canal virtuel hors de la liste fermée d'ADR-0095 (`drdynvc` et le contrôle d'affichage) et d'ADR-0096 (`cliprdr`) ; client RDP/VNC externe ; image > 4 Mio ou > 16 777 216 px ; tout PDU, encodage ou ordre hors du sous-ensemble annoncé ; toute session non révocable (`proxycore.LiveSessions` absent).
 
 ## Architecture et contrats
 
@@ -328,7 +364,7 @@ sequenceDiagram
 | `SCREEN_ALLOWED_ORIGINS` | vide (même origine) | origines WebSocket acceptées |
 | `RDP_CONNECT_TIMEOUT_SECONDS` | `15` | poignée de main cible (CredSSP compris) |
 | `VNC_CONNECT_TIMEOUT_SECONDS` | `10` | poignée de main cible |
-| `RDP_ENABLED` | `false` | Broker et proxy (ADR-0088, qui remplace `RDP_ENGINE_ENABLED`) : ouvre `rdp` aux opérateurs ; seuls `true` et `false` sont lus, toute autre valeur est fatale |
+| `RDP_ENABLED` | `true` depuis le 13 novembre 2026 | Broker et proxy (ADR-0088, qui remplace `RDP_ENGINE_ENABLED`) : ouvre `rdp` aux opérateurs ; seuls `true` et `false` sont lus, toute autre valeur est fatale |
 
 Toute valeur absente, hors bornes ou inconnue est fatale au démarrage (`settings/security.yaml`, règle « défaut strict »).
 
@@ -404,7 +440,7 @@ Mesurer l'encodage PNG, l'intervalle de capture, la latence d'acquittement et la
 | Cookie d'attache rejoué | second upgrade avec le même cookie | refus, aucun second flux |
 | PDU hostile | fuzz + PDU de taille maximale + 1 | pas de panique, pas d'allocation non bornée, session fermée |
 | Entrée hors bornes / flood | coordonnées, boutons, type inconnu, rafale | session fermée ou événement coalescé, jamais d'effet hors trame |
-| Presse-papiers | tentative `ClientCutText`, canal `cliprdr` | aucun canal ouvert, aucun texte transmis |
+| Presse-papiers | tentative `ClientCutText`, canal `cliprdr` | VNC : aucun texte transmis. RDP (amendé par ADR-0096) : `cliprdr` n'est annoncé qu'avec `SCREEN_CLIPBOARD` et un droit ; chaque transfert est audité, enregistré et acquitté avant livraison, sinon refusé |
 | Divergence affichage/enregistrement | recorder et client factices comparent les octets | l'image affichée est exactement l'image acquittée |
 
 Chaque garantie est mesurée **rouge avant** sa garde (même branche, commit précédent) puis verte, et une mutation qui retire la garde doit tuer le test. Les cibles réelles sont optionnelles (`OPENBASTION_RDP_TARGET`, `OPENBASTION_VNC_TARGET`) et ne remplacent pas les serveurs factices : elles prouvent l'interopérabilité, pas les refus.
@@ -858,7 +894,7 @@ Validation de l'incrément 31 :
 
 Le décodeur RDP6 accepte désormais les profils AYCoCg (`CLL=1..7`) sans chroma subsampling (`CS=0`), en complément du profil ARGB (`CLL=0`). Les plans alpha, luma, Co et Cg sont lus dans leur ordre normatif ; l'alpha reste inchangé et l'absence de plan alpha produit une image opaque. Les plans peuvent être RAW ou RLE, en réutilisant le décodeur de plans borné existant.
 
-Les composantes Co/Cg sont interprétées comme des échantillons signés, puis restaurées selon le niveau CLL. La transformation inverse AYCoCg vers RGB utilise les coefficients normatifs à demi-précision signée et borne chaque canal de sortie à `[0,255]`. Les dimensions, tailles de plan, limites d'allocation, consommation exacte et règles de padding existantes restent appliquées. Le profil avec subsampling (`CS=1`) et les bits réservés restent refusés.
+~~Les composantes Co/Cg sont interprétées comme des échantillons signés, puis restaurées selon le niveau CLL.~~ **Corrigé le 21 novembre 2026** (voir la section de cette date) : chaque octet de chrominance est décalé de `CLL - 1`, puis seulement lu comme signé. La transformation inverse AYCoCg vers RGB utilise les coefficients normatifs à demi-précision signée et borne chaque canal de sortie à `[0,255]`. Les dimensions, tailles de plan, limites d'allocation, consommation exacte et règles de padding existantes restent appliquées. Le profil avec subsampling (`CS=1`) et les bits réservés restent refusés.
 
 Le `bitmapCompressionFlag` de Confirm Active reste à zéro : l'ajout de profils de décodage isolés ne constitue pas encore une négociation complète de toutes les capacités RDP6. Aucun test Windows/RDS réel n'est revendiqué ; le runtime et la route RDP restent désactivés.
 
@@ -1799,3 +1835,50 @@ La PR #101 avait vu la touche Windows ne pas atteindre l'interface de Windows. `
 Le drapeau `KBDFLAGS_EXTENDED` est donc bien transmis et lu. Seule la touche Windows n'est pas honorée. La cause n'est pas établie : même encodage, même chemin, et le clavier annoncé est celui de FreeRDP. **Limite** : l'opérateur ouvre le menu Démarrer par Ctrl+Échap.
 
 **Corrigé au passage** : l'export de la cible relisait le mauvais `kbd.txt`, une copie restée sur le partage. Il prend le plus récent, hors du partage.
+
+## 2026-11-21 — Correction : la chrominance AYCoCg du planar RDP 6.0
+
+**Le défaut** : `decodeRDP6AYCoCg` lisait chaque octet de chrominance comme signé, puis le décalait de `CLL` et prenait la moitié des coefficients. Or un octet de chrominance porte une valeur signée de `8 - CLL + 1` bits. À partir de `CLL` 2, une valeur dont le bit de poids fort est posé perdait son signe. Le défaut a été trouvé en corrigeant NSCodec (ADR-0101, incrément 3 bis), qui fait la même conversion : le fond d'écran bleu du Windows de la CI y était sorti orange.
+
+**Correction** : l'octet est décalé de `CLL - 1`, puis seulement lu comme signé ; ensuite R = Y + Co − Cg, G = Y + Cg, B = Y − Co − Cg, chaque canal borné à 8 bits. C'est la conversion de MS-RDPEGDI 3.1.9.1.2, celle de FreeRDP, et celle de NSCodec, éprouvée contre Windows. Rien ne change à `CLL` 1, où les deux lectures coïncident, ni en ARGB (`CLL` 0), qui n'utilise pas cette conversion.
+
+**Prouvé** :
+- le test rouge d'abord : l'échantillon réel du fond d'écran bleu (Y 107, Co 37, Cg 63 à `CLL` 3) sortait (107, 234, 0), un jaune-vert ; il sort maintenant (3, 103, 219) ;
+- les cas existants à `CLL` 1 à 7 passent sans changement ;
+- les deux fuzzers du planar restent propres.
+
+**Non éprouvé** : on ne sait pas si les Windows de la CI envoient de l'AYCoCg à `CLL` 2 ou plus sur ce chemin. Les captures à 32 bpp le montreront s'ils le font.
+
+
+## 2026-12-16 — `Reactivation` : quand Windows ne rend la session à aucune connexion
+
+**Constaté** : sur Windows Server 2019, `TestRDPWindowsIsolation_Reactivation` a échoué 4 fois sur 10 depuis le 14 décembre (runs 49233568581, 49649141876, 49738279802, 49755337712). Chaque fois, les deux connexions ont le même bilan : flux calme, aucune notification de logon, aucune réactivation, aucun Set Error Info. Sur les 11 runs antérieurs, aucun échec.
+
+**Cause établie** :
+- Les deux écrans (`reactivation-1.png`, `reactivation-2.png`) affichent le refus de Windows : « Remote Desktop Services is currently busy. Please try again in a few minutes ».
+- Le journal `LocalSessionManager` de Windows donne le déroulé. Depuis le 14 décembre, le job 2019 enchaîne directement `LogoffEndsTheSession`, puis l'étape `ExtendedMouseButtons` : un nouveau logon, coupé 0,4 s après son ouverture. Viennent ensuite `MouseXSlowPath` et `MouseRelativeFastAndSlowPath`, deux connexions brèves.
+- L'une d'elles arrive pendant ce premier logon : « transitioning from Connected in response to EvLogon » (événement 36).
+- Windows garde alors la session de l'utilisateur 31 s (mesuré deux fois). Pendant ce temps, il place chaque connexion dans une session temporaire (4) qui affiche le message, sans logon.
+- Les deux connexions de `Reactivation` tombent dans cette fenêtre. Le test suivant, `Reconnect`, arrive après et retrouve la session 3.
+- Le flux n'en dit rien : ni PDU, ni erreur. Le codec n'est pas en cause.
+
+**Décidé** : le test réessaie dans ce seul cas, où Windows ne donne la session à aucune des deux connexions (`windowsHandedNoSession` : flux calme, sans logon, sans réactivation, sans Set Error Info, sur les deux connexions). Il fait 3 tentatives au plus, à 60 s d'intervalle. Une tentative qui a atteint la session est jugée une seule fois, par les mêmes contrôles qu'avant (logon notifié à la reprise, aucun flux refusé). Après la dernière tentative, l'échec dit que Windows n'a rendu aucune session.
+
+**Prouvé**, sans Windows :
+- `TestReactivationVerdict` et `TestReactivationAttempts` sont rouges avant le changement, sur le cas mesuré en CI.
+- Huit mutations de la décision sont rouges : un nouvel essai pour tout échec, le logon de la reprise non exigé, un essai malgré un logon, un flux arrêté, un Set Error Info ou une réactivation, des tentatives sans borne, et des tentatives épuisées qui passent.
+- Le codec reste couvert par ses tests hermétiques :
+  - une Deactivate All non suivie, ou une reprise qui garde l'ancien partage, rendent `TestReadBitmapUpdateReactivates` rouge ;
+  - une notification de logon jamais vue rend `TestReadBitmapUpdateRecordsTheLogonNotification` rouge ; contre Windows, elle épuiserait les 3 tentatives.
+
+**Limite** : en 22 runs, Windows (2019 comme 2022) n'a jamais envoyé de Deactivate All sur cette reprise. Le suivi de la réactivation n'est donc éprouvé que par les tests hermétiques et par le serveur shadow de FreeRDP, pas par ce test Windows.
+
+## 2026-12-16 — Le créneau « currently busy » supprimé à la source
+
+**Constaté** : dans 12 des 16 jobs dont l'artefact était lisible (runs 49738279802, 49751097254 et 49755337712), la session ouverte après `LogoffEndsTheSession` reçoit des erreurs de transition (événement 36 du `LocalSessionManager`) avant son logon (événement 21). Le cas touche 2019 et 2022. L'étape `ExtendedMouseButtons` fermait ce logon 0,3 à 0,5 s après l'avoir ouvert ; les connexions brèves suivantes tombaient alors dessus, d'où le créneau de 31 s décrit ci-dessus.
+
+**Décidé** : `TestRDPWindows_ExtendedMouseButtons` attend que Windows notifie le logon, 90 s au plus, avant de cliquer et de fermer. Un logon jamais notifié est un échec. Ses clics vont désormais au bureau de l'utilisateur, plus à l'écran de logon. L'ordre des tests d'isolation ne change pas. Le nouvel essai de `Reactivation` reste, pour le cas où Windows ne rend la session à aucune connexion. L'étape « What Windows logged » imprime à chaque run les événements 21, 23 et 36 depuis la déconnexion, et compte les erreurs avant le logon.
+
+**Prouvé sans Windows** : `TestWaitForWindowsLogon` (4 cas), 5 mutations rouges.
+
+**Prouvé contre Windows** (run 49789890708, PR #519) : sur les 5 cibles de la matrice, 0 erreur 36 avant le logon et 0 événement 36 sur EvLogon ; avant le changement, ces erreurs touchaient 12 jobs sur 16. `Reactivation` passe à la première tentative sur les 5 cibles. Ce n'est qu'un run : le nouvel essai reste (NOTES_SANDBOX, 16 décembre 2026).

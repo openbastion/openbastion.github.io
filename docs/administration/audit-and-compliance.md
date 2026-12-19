@@ -26,7 +26,8 @@ Pour donner ce pouvoir à une astreinte, sur un compte :
 curl -X POST https://bastion.example.com/api/v1/policies \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"name": "oncall-can-end-prod-db-01-sessions", "role": "oncall",
-       "resourcePattern": "session-terminate:account:<id-de-prod-db-01>", "effect": "allow"}'
+       "resourcePattern": "session-terminate:account:<id-de-prod-db-01>",
+       "actionPattern": "session:terminate", "effect": "allow"}'
 ```
 
 Un `*` final est un préfixe : `session-terminate:account:*` couvre **tous** les comptes — réservez-le à un rôle d'urgence réellement transverse, et gardez à l'esprit que `*` seul, ou `session*`, couvrent aussi cette ressource. Un refus explicite (`effect: deny`) l'emporte toujours.
@@ -45,7 +46,8 @@ Ce que l'on voit dans l'audit : la terminaison (`session.terminate`) est écrite
 curl -X POST https://bastion.example.com/api/v1/policies \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"name": "secops-can-read-prod-db-01-sessions", "role": "secops",
-       "resourcePattern": "session-read:account:<id-de-prod-db-01>", "effect": "allow"}'
+       "resourcePattern": "session-read:account:<id-de-prod-db-01>",
+       "actionPattern": "session:read", "effect": "allow"}'
 ```
 
 Un `*` final est un préfixe : `session-read:account:*` couvre **tous** les comptes — et donc les **justifications d'urgence** de toutes les demandes ; réservez-le à un rôle réellement transverse, et gardez à l'esprit que `*` seul, ou `session*`, couvrent aussi cette ressource. Un refus explicite (`effect: deny`) l'emporte toujours. **Lire une session n'est pas lire ce qui s'y est tapé** : les commandes enregistrées restent derrière le rôle auditeur du Command Recorder.
@@ -86,6 +88,14 @@ L'Audit Service écrit périodiquement une **ancre** — l'identifiant et le has
 - Les deux vont ensemble (l'une sans l'autre : refus de démarrer), et demandent `AUDIT_ANCHOR_FILE` (les points de contrôle y sont gardés).
 - **Si la chaîne ne se vérifie pas, rien n'est archivé ni supprimé** : une ligne de journal par épisode (« archiving stopped, nothing more leaves the database »), réessai à l'heure suivante.
 - **Détruire une archive** à la fin de la durée légale se fait par le stockage (cycle de vie, rétention WORM), jamais par le service. La chaîne en base reste vérifiable sans elle ; ce qu'elle contenait n'est plus consultable.
+- **Vérifier une archive hors ligne** (ADR-0192) — sur une copie des archives et du fichier d'ancres, sans base ni réseau, avec la clé de chaîne dans l'environnement (jamais en argument) :
+
+  ```sh
+  AUDIT_CHAIN_KEY_HEX=… AUDIT_CHAIN_PREVIOUS_KEYS_HEX=… \
+    audit-service verify-archive --anchors /copie/anchors.jsonl --dir /copie/archives [--archive audit-2025-01.jsonl]
+  ```
+
+  Une ligne `verified …` par archive vérifiée (nombre d'événements, premier et dernier identifiant, SHA-256), sortie 0 ; sinon le refus, sortie 1, et rien n'est dit vérifié. Une archive se vérifie sans les précédentes : celles détruites à la fin de leur durée légale ne manquent pas. L'outil n'écrit rien, pas même le fichier d'ancres s'il est absent.
 - **Un retour à un binaire d'avant ADR-0032** sur un fichier d'ancres qui contient des points de contrôle fait répondre `verify-chain` en `409` (« not an anchor ») : ce binaire ne connaît pas ces lignes.
 
 ## Les connexions (ADR-0064)
@@ -112,3 +122,76 @@ Chaque jeton émis est un événement `auth.login` ou `auth.login_mfa` de la cha
 - **Dans la chaîne** : chaque session servie au titre d'une politique est un `session.read` écrit **avant** la réponse ; une seule manque, rien n'est servi (`503`). Vos propres sessions et celles que vous avez décidées n'écrivent rien : vous n'y apprenez rien de nouveau.
 
 *À venir* — les deux recherches dans l'Admin UI.
+
+
+## Rapprocher les injections de secrets Vault (ADR-0112)
+
+Le CLI d'administration peut rapprocher les événements `session.secret_injection_started`, `session.secret_injected` et `session.secret_injection_failed`, y compris ceux des archives historiques après vérification de chaque archive et de ses checkpoints. Cette lecture est strictement en lecture seule et reste réservée au certificat mTLS `admin-cli` ; elle n'est pas exposée à l'Admin UI tant que l'ADR-0113 proposé n'a pas été accepté.
+
+```sh
+openbastion-cli audit secret-injections \
+  -audit https://audit-service:8082 \
+  -limit 100 \
+  -output table
+```
+
+Le CLI utilise `INTERNAL_TLS=required` (défaut), `TLS_CERT_FILE`, `TLS_KEY_FILE` et `TLS_CA_FILE` avec le certificat `admin-cli`. La sortie JSON est disponible avec `-output json`. Pour la page suivante, reprendre la valeur `next_before` avec `-before` :
+
+```sh
+openbastion-cli audit secret-injections \
+  -audit https://audit-service:8082 \
+  -limit 100 \
+  -before 0123456789abcdef0123456789abcdef \
+  -output json
+```
+
+`completed` signifie uniquement qu'un événement terminal positif cohérent a été journalisé ; cela ne prouve pas la réception intégrale du secret par la cible. `failed` peut correspondre à une frappe partielle et `outcome_unknown` signifie que les preuves ne permettent pas de conclure. **Ne jamais relancer automatiquement une injection** : vérifier manuellement l'état de la cible avant toute nouvelle action. Le CLI refuse les réponses sans `Cache-Control: no-store`, les couvertures d'archives incomplètes, les identifiants invalides et les réponses supérieures à 1 Mio.
+
+
+### Rapprochement des injections Vault
+
+Dans **Enregistrements**, le panneau « Rapprochement des injections Vault » présente les résultats corrélés de l’Audit Service, y compris les archives vérifiées. L’accès est réservé aux rôles auxquels une politique explicite attribue `audit:secret-injections:read` sur `audit:secret-injections:all`. Cette permission est transverse à tous les comptes et toutes les sessions ; elle n’est pas implicite pour `platform-admin` ni `session-auditor`. La consultation est en lecture seule et ne modifie pas la chaîne d’audit. `outcome_unknown` et `failed` exigent une vérification manuelle de la cible ; aucune réinjection automatique n’est proposée.
+
+
+## Relevé d'activité privilégiée (ADR-0160)
+
+L'Audit Service calcule un relevé agrégé de l'activité privilégiée sur une période fermée d'au plus 92 jours : actions, sessions par protocole, approbations, break-glass, injections de secrets classées comme en ADR-0112, alertes par sévérité. Il le compte sur la chaîne d'audit et les archives, toutes vérifiées dans la même lecture. Si l'une ne se vérifie pas, aucun rapport n'est rendu (`503`), jamais un rapport partiel. Le relevé ne nomme personne : ni acteur, ni compte, ni cible.
+
+**Par l'API publique** (ADR-0160, incrément 3) : `GET /reports/privileged-activity?from=…&to=…`, avec un jeton. Le rôle doit avoir une politique explicite sur l'action `audit:activity-report:read` et la ressource exacte `audit:activity-report:all`. Aucun rôle ne la reçoit implicitement, pas même `platform-admin`. Le compte `auditor` du sandbox la reçoit par le seed (`session-auditor-activity-report`). Pour la donner à un autre rôle :
+
+```sh
+curl -sS -X POST "$GATEWAY/policies" -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"auditors-activity-report","role":"auditor","resourcePattern":"audit:activity-report:all","actionPattern":"audit:activity-report:read","effect":"allow"}'
+curl -sS "$GATEWAY/reports/privileged-activity?from=2026-11-01T00:00:00Z&to=2026-12-01T00:00:00Z" \
+  -H "Authorization: Bearer $AUDITOR_TOKEN"
+```
+
+- `from` et `to` sont les seuls paramètres acceptés : tout autre paramètre, dont un `actor_id`, donne `400`. Le lecteur écrit dans la chaîne est l'utilisateur du jeton.
+- `403` sans la politique. Ce refus n'est pas écrit dans la chaîne d'audit (décision de l'incrément 3 d'ADR-0160).
+- `429` `report_busy` quand l'Audit Service calcule déjà 2 rapports : attendre `Retry-After`.
+- `503` : Authorization ou Audit Service indisponible, historique non vérifiable, ou lecture non écrite. La Gateway ne relaie aucun diagnostic interne ; la cause est dans le journal de l'Audit Service.
+
+**Dans l'Admin UI** : **Audit & conformité**, onglet **Rapports** (ou le bouton « Générer un rapport »). Choisir deux jours, inclus, en UTC, puis « Générer le relevé ». La page affiche la couverture, l'heure du calcul et l'empreinte à côté des compteurs. Sans la permission, l'onglet dit laquelle manque et le bouton reste grisé.
+
+Par la route interne, avec le certificat `admin-cli` :
+
+```sh
+curl --fail --silent --show-error \
+  --cacert .pki/ca.pem --cert .pki/admin-cli/cert.pem --key .pki/admin-cli/key.pem \
+  -H 'Content-Type: application/json' \
+  -d '{"from":"2026-11-01T00:00:00Z","to":"2026-12-01T00:00:00Z"}' \
+  https://audit-service:8082/audit/v1/reports/privileged-activity
+```
+
+- **Chaque lecture est écrite dans la chaîne** avant d'être servie (`audit.activity_report.served`, avec l'empreinte du rapport). Lire un relevé laisse donc une trace, au nom de `admin-cli` ou de l'utilisateur que la Gateway a vérifié.
+- **Vérifier un relevé reçu** : la même période redonne la même empreinte (`report_digest`), même après archivage des mois qu'elle couvre. Une empreinte différente pour la même période signifie qu'un événement de la période a changé, été ajouté ou été retiré : vérifier alors la chaîne avec `verify-chain`.
+- **Ce que le relevé ne fait pas** : pas de score de risque, pas de verdict de conformité ni d'intégrité. `503` n'est pas un verdict de falsification : seul `verify-chain` en donne un.
+- **Coût** : chaque relevé relit et vérifie toute la chaîne retenue et toutes les archives. Les durées mesurées sont dans ADR-0160.
+
+## File de détection des alertes de session (ADR-0117/0122)
+
+L’Audit Service transforme en arrière-plan les événements sources authentifiés du catalogue v1 en occurrences opérateur. La source reste dans la chaîne signée ; la projection `session_alerts` ne contient que l’identifiant de session, la règle/version, la sévérité et un résumé constant. La file de détection est distincte de la file webhook `alert_outbox`.
+
+Le worker vérifie la chaîne avant traitement. En cas d’erreur, l’élément reste dans `session_alert_detection_outbox` et sa prochaine tentative est différée ; une saturation à 4 096 éléments refuse atomiquement un nouvel événement source candidat, conformément au fail-closed. Surveillez les erreurs `session alert detection worker unavailable` et la croissance de cette table.
+
+Dans **Sessions > Alertes**, l’opérateur consulte uniquement les occurrences visibles par sa permission `session-alerts:read`. Le résumé est un instantané serveur ; la liste est limitée à 50 éléments par page et filtrable par statut et sévérité. Un acquittement nécessite `session-alerts:acknowledge`, une confirmation explicite et la révision affichée ; l'Audit Service inscrit l'événement signé et la projection dans la même transaction. Un `409` signifie que l'occurrence a changé entre-temps : la vue est rechargée, sans rejouer l'ancienne révision. Un `403` indique une permission manquante ; un `503` signifie que l'action ne peut pas être confirmée. Cette permission de file ne confère jamais `session.read` sur la session associée. En production, vérifier que `durable=true` et que l'Audit Service utilise PostgreSQL ; le mode mémoire est réservé au développement et aux tests.
