@@ -57,7 +57,7 @@ Chaque section correspond à un dossier de `docs/` dans le dépôt principal : l
 
 ## État du projet
 
-OpenBastion est en cours d’implémentation du MVP (version `0.0.1-dev`, licence Apache 2.0). Ce que décrit cette documentation est ce que fait le code ; ce qui est prévu sans être construit est listé sur la [feuille de route](/roadmap) et dans les index de section.
+OpenBastion est en cours d’implémentation du MVP (version `0.0.1-dev`, licence [GNU AGPL v3.0 only](/licensing/), `AGPL-3.0-only`). Ce que décrit cette documentation est ce que fait le code ; ce qui est prévu sans être construit est listé sur la [feuille de route](/roadmap) et dans les index de section.
 
 - Les garanties que le MVP tient réellement : [Vue d’ensemble de la sécurité](/security/security-overview)
 - **Ce que le MVP ne garantit pas encore** — à lire avant toute mise en production : [Limites connues](/security/known-limitations)
