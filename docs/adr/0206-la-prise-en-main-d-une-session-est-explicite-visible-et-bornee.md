@@ -1,0 +1,29 @@
+# ADR-0206 — La prise en main d'une session est explicite, visible, attribuée et bornée
+
+**Statut** `Proposé` · 11 décembre 2026 · en attente du go du propriétaire. La conception a été validée sur maquettes le 11 décembre 2026 ([proposition](../ui/proposition-ui-ux/index.md)) ; cet ADR n'autorise pas à lui seul la mise en œuvre.
+
+**Contexte** — Aucune capacité serveur ne permet à un administrateur d'agir dans la session d'un autre. Le prototype affiche une bannière que l'utilisateur peut masquer. Suppose ADR-0205. Écran [12](../ui/proposition-ui-ux/ecrans/12-admin-observation-prise-en-main.md).
+
+**Décision**
+
+1. Deux modes : partagé (les deux saisissent) et exclusif (les saisies du demandeur sont suspendues).
+2. Droit distinct de l'observation, step-up MFA, motif, ticket, consentement par défaut, durée maximale de 15 minutes proposée.
+3. Chaque entrée enregistrée porte son auteur. `session.takeover_started` précède la première entrée, `session.takeover_ended` clôt ; sans audit ni enregistrement, pas de prise en main.
+4. Le contrôle revient au demandeur à la restitution, à l'échéance ou à la perte de l'administrateur.
+5. La bannière du demandeur ne se masque pas. L'interface n'annonce un contrôle qu'après confirmation du serveur.
+6. Refusé : prise en main silencieuse, saisie d'un secret par l'administrateur hors du mécanisme existant (ADR-0097), usage du presse-papiers au-delà de la politique du compte.
+
+**Conséquences**
+
+- (+) Rien n'est mesuré : non mis en œuvre.
+- (−) Les actions de l'administrateur s'exécutent sous le compte de la session : sur la cible, rien ne les distingue ; seule la trace d'OpenBastion le fait. L'enregistrement doit changer de format pour porter l'auteur. Risque de litige sur les responsabilités.
+
+**Alternatives envisagées**
+
+- **Terminer la session et ouvrir la sienne** : possible aujourd'hui, perd le contexte de l'utilisateur.
+- **Mode exclusif seul** : plus simple à attribuer, mais empêche l'assistance conjointe.
+
+
+## Précisions contractuelles — attribution et durée de prise en main
+
+La durée maximale de 15 minutes est un plafond serveur non extensible par le client ; une politique peut imposer une durée plus courte. Le consentement du demandeur est explicite et renouvelé pour chaque prise en main, sauf politique de notification préalablement configurée et autorisée. Chaque événement d'entrée porte l'identité de l'acteur réel (demandeur ou administrateur) en plus de l'identité technique de la session. Le format d'enregistrement et les exports/replays préservent cette attribution sans fusionner les deux acteurs. La perte de l'audit ou de l'enregistrement interrompt immédiatement la prise en main et restitue le contrôle au demandeur. Le retour de contrôle est confirmé par le serveur, jamais déduit de la seule fermeture du panneau UI.

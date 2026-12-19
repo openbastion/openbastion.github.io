@@ -1,13 +1,14 @@
 # API
 
-L'API REST publique est servie par la Gateway sous `/api/v1`. Sa spécification est [`rest/openapi.yaml`](rest/openapi.yaml) (OpenAPI 3.1) ; ses conventions (version, authentification, pagination, erreurs, limitation de débit) sont dans [`conventions.md`](conventions.md). Les contrats entre services sont dans [`grpc/README.md`](grpc/index.md) et `proto/`.
+L'API REST publique est servie par la Gateway sous `/api/v1`. Sa spécification est [`rest/openapi.yaml`](rest/openapi.yaml) (OpenAPI 3.1) ; ses conventions (version, authentification, pagination, erreurs, limitation de débit) sont dans [`conventions.md`](conventions.md). Les contrats entre services sont dans [`grpc/README.md`](grpc/index.md) et `proto/`. Les contrats HTTP internes sous mTLS (non exposés par la Gateway) sont documentés dans [`internal/audit-service.md`](internal/audit-service.md).
 
 ## Table récapitulative des endpoints
 
 | Endpoint | Méthode | Domaine | Description |
 |---|---|---|---|
 | `/auth/login` | POST | auth | Authentification locale (mot de passe) |
-| `/auth/oidc/start` | POST | auth | Commence une connexion fédérée OIDC : URL du fournisseur (ADR-0035) |
+| `/auth/oidc/start` | POST | auth | Commence une connexion fédérée OIDC : URL du fournisseur (ADR-0035) ; `loginHint` facultatif (ADR-0180) |
+| `/auth/discover` | POST | auth | Oriente un identifiant vers le fournisseur OIDC de son domaine, ou vers le mot de passe ; ne cherche aucun compte (ADR-0180) |
 | `/auth/oidc/callback` | POST | auth | Termine une connexion fédérée OIDC : `code` et `state` → jeton (ADR-0035) |
 | `/auth/ldap` | GET | auth | Dit si la connexion par annuaire est activée (ADR-0061) |
 | `/auth/ldap/login` | POST | auth | Connexion avec le mot de passe de l'annuaire LDAP ou Active Directory → jeton (ADR-0061) |
@@ -15,8 +16,11 @@ L'API REST publique est servie par la Gateway sous `/api/v1`. Sa spécification 
 | `/auth/mfa/enroll`, `/auth/mfa/enroll/confirm` | POST | auth | Enrôlement : le code d'un administrateur → le secret TOTP ou les options d'une clé ; un premier code → jeton (ADR-0062, ADR-0065) |
 | `/auth/mfa/webauthn/verify`, `/auth/mfa/webauthn/enroll/confirm` | POST | auth | Clé de sécurité (WebAuthn) : la signature du navigateur → jeton ; la clé créée → enregistrée, jeton (ADR-0065) |
 | `/auth/mfa/webauthn/keys/add` | POST | auth | Clé de secours : la signature de la clé actuelle et un code d'administrateur → les options de la nouvelle clé (ADR-0066) |
+| `/auth/mfa/recovery/verify` | POST | auth | Code de récupération : le défi d'un `401 {mfa: required}` qui annonce `recovery` et un code → jeton, une fois par code (ADR-0177) |
+| `/auth/me/recovery-codes/start`, `/auth/me/recovery-codes` | POST | auth | Le titulaire prouve son second facteur, puis reçoit dix codes de récupération, affichés une fois (ADR-0177) |
 | `/auth/token/refresh` | POST | auth | Renouvellement de jeton |
 | `/auth/me` | GET | auth | Profil courant |
+| `/auth/me/capabilities` | GET | auth | Capacités de l'Admin UI pour l'appelant : une valeur par fonction, d'après ses politiques ; image, jamais autorisation (ADR-0131) |
 | `/sessions` | GET / POST | sessions | Lister les demandes break-glass en attente que l'on peut décider (`status=pending_approval` seul, ADR-0012) / demander une session |
 | `/sessions/{id}` | GET / DELETE | sessions | Détail (demandeur, décideur, ou politique `session-read:account:{id}`) / terminaison |
 | `/sessions/{id}/connect` | POST | sessions | Ticket de connexion vers le SSH Proxy (réservé au demandeur) |
@@ -26,6 +30,8 @@ L'API REST publique est servie par la Gateway sous `/api/v1`. Sa spécification 
 | `/vault/accounts` | GET / POST | vault | Lister / onboarder un compte privilégié |
 | `/vault/accounts/{id}` | GET / DELETE | vault | Détail / suppression |
 | `/vault/accounts/{id}/host-key` | PUT | vault | Épingler la clé d'hôte de la cible (ADR-0039) |
+| `/vault/accounts/{id}/screen-profile` | PUT | vault | Profil d'écran d'un compte RDP : canaux (`graphics`, `bitmap`) et profondeurs (16, 32) permis, et leurs défauts ; l'opérateur choisit dans ces limites (ADR-0132) |
+| `/vault/accounts/{id}/kerberos` | PUT | vault | Royaume et KDC (1 à 4) d'un compte RDP : ses sessions s'authentifient par Kerberos seul, sans repli vers NTLM ; le ticket nomme `TERMSRV/<nom épinglé>` ; `null` revient à NTLMv2 (ADR-0100) |
 | `/vault/accounts/{id}/rotate` | POST | vault | Rotation manuelle |
 | `/policies` | GET / POST | policies | Politiques RBAC |
 | `/audit/events` | GET | audit | Recherche d'événements d'audit |

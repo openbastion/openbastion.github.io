@@ -15,7 +15,15 @@ Le monorepo est organisé en **modules Go indépendants** (`go.work`), pas en un
 
 ```
 openbastion/
+├── agents/                       # binaires distribués proposés en v0.0.3
+│   ├── network-agent/             # passerelle TCP sortante, sans privilège root permanent
+│   └── security-agent/            # collecte hôte en lecture seule, identité séparée
+│
 ├── services/                     # microservices backend, un dossier par domaine (§4 docs/architecture/system-overview.md)
+│   ├── agents/                    # services centraux du framework d'agents (v0.0.3)
+│   │   ├── agent-registry/        # enrôlement, identité, certificats et révocation
+│   │   ├── agent-control/         # présence, capacités et multiplexage des tunnels
+│   │   └── agent-telemetry/       # ingestion, validation et acquittement de télémétrie
 │   ├── access/
 │   │   ├── api-gateway/
 │   │   ├── authentication/
@@ -58,7 +66,8 @@ openbastion/
 │   └── platform/
 │       └── scheduler/
 │
-├── proto/                        # contrats gRPC/Protobuf partagés (source de vérité inter-services)
+├── proto/                        # contrats Protobuf (source de vérité des messages)
+│   ├── agent/v1/                  # contrats agent (gRPC streaming, ADR-0103)
 │   ├── access/v1/
 │   ├── proxy/v1/
 │   ├── vault/v1/
@@ -79,10 +88,10 @@ openbastion/
 │   └── errors/                   # types d'erreurs partagés, mapping gRPC/HTTP
 │
 ├── web/
-│   ├── admin-ui/                 # React / TypeScript / Vite — interface opérateur
-│   ├── user-portal/              # React / TypeScript / Vite — interface self-service
-│   ├── openbastion-icons/        # package React/SVG des icônes OpenBastion
+│   ├── admin-ui/                 # React / TypeScript / Vite — interface administrateur
+│   ├── user-portal/              # React / TypeScript / Vite — interface opérateur
 │   ├── packages/
+│   │   ├── icons/                # package React/SVG des icônes OpenBastion
 │   │   ├── ui/                   # primitives UI génériques partagées
 │   │   ├── design-tokens/        # tokens et thèmes partagés
 │   │   ├── api-client/           # client de l'API publique Gateway
@@ -189,7 +198,7 @@ web/
 │       │   ├── providers/
 │       │   └── layouts/
 │       │
-│       ├── features/
+│       ├── pages/
 │       │   ├── home/
 │       │   ├── resources/
 │       │   ├── access-requests/
@@ -210,11 +219,8 @@ web/
 │       ├── types/
 │       └── test/
 │
-├── openbastion-icons/
-│   ├── src/
-│   └── ...
-│
 ├── packages/
+│   ├── icons/
 │   ├── ui/
 │   ├── design-tokens/
 │   ├── api-client/
@@ -230,8 +236,10 @@ web/
 |---|---|
 | `admin-ui/` | Interface opérateur et administration ; aucun parcours self-service propre au portail |
 | `user-portal/` | Interface self-service : ressources, demandes, sessions, approbations conditionnelles, activité et profil |
-| `openbastion-icons/` | Source commune des icônes de marque et fonctionnelles |
-| `packages/ui/` | Primitives visuelles génériques, sans connaissance des domaines PAM |
+| `packages/icons/` | Source commune des icônes de marque et fonctionnelles |
+| `packages/ui/` | Composants React/TypeScript génériques et styles tokenisés, sans connaissance des domaines PAM |
+| `packages/screen/` | Client du protocole d'écran de la Gateway (`@openbastion/screen`, ADR-0162) : protocole, clavier, `ScreenView` ; sans route, jeton, stockage ni texte propre |
+| `packages/auth-ui/` | Connexion web partagée (`@openbastion/auth-ui`, ADR-0165) : cérémonies du second facteur et WebAuthn sur le contrat public, `AuthShell` (page de connexion commune aux deux applications, accent par `data-portal`, ADR-0168), `AuthFlow`, `SecondFactor`, `EnrollWizard`, `CodeForm` ; sans client HTTP, jeton, stockage ni texte propre |
 | `packages/design-tokens/` | Tokens sémantiques et thèmes clair/sombre |
 | `packages/api-client/` | Client HTTP de l'API publique Gateway uniquement |
 | `packages/contracts/` | Types frontend issus des contrats API publics ; OpenAPI reste la source de vérité |
@@ -241,7 +249,7 @@ web/
 Règles de dépendance :
 
 1. `admin-ui` et `user-portal` sont indépendants ; aucune importation directe entre leurs fonctionnalités ou leurs composants métier.
-2. Les deux applications peuvent consommer `openbastion-icons` et les packages partagés via leurs interfaces publiques.
+2. Les deux applications peuvent consommer `packages/icons` et les packages partagés via leurs interfaces publiques.
 3. Les packages partagés ne dépendent d'aucune application ; les cycles de dépendances sont interdits.
 4. Les composants réutilisés par plusieurs applications et réellement génériques vont dans `packages/ui/`. Un composant propre au portail reste dans `user-portal/src/components/` ou dans sa feature.
 5. `packages/api-client/` ne contacte que l'API publique Gateway. Le navigateur n'accède jamais directement aux microservices, bases, bus, Redis, OpenSearch ou MinIO.
@@ -295,3 +303,25 @@ Une page n'existe que si son contenu décrit ce que fait le code ; ce qui est pr
 - Les tests d'intégration/e2e/performance/sécurité (`test/`) tournent sur un sous-ensemble de la matrice CI, pas sur chaque commit de service isolé.
 
 - `pkg/tlspin` : épinglage TLS des cibles, avec validation PKI conservée en production et chemin pin-only compilé uniquement avec `-tags development`.
+
+
+## 10. Agents distribués — structure cible v0.0.3
+
+L'organisation suivante est **proposée** par ADR-0102 à ADR-0110 ; elle ne décrit pas des binaires ou services déjà présents.
+
+```text
+agents/
+├── network-agent/
+│   ├── cmd/openbastion-network-agent/
+│   └── internal/{identity,enrollment,control,tunnel,policy,telemetry}
+└── security-agent/
+    ├── cmd/openbastion-security-agent/
+    └── internal/{collectors/linux,collectors/windows,queue,telemetry,health}
+
+services/agents/
+├── agent-registry/       # enrôlement PKI, inventaire, révocation
+├── agent-control/        # flux gRPC, capacités, tunnels, présence
+└── agent-telemetry/      # validation, acquittement et provenance
+```
+
+Les agents ne partagent pas de processus, de compte système, de clé privée ni de socket IPC privilégié. Les packages communs éventuels doivent rester sans état et ne pas introduire de privilèges partagés. Les contrats de référence sont sous `proto/agent/v1/`; l'architecture est décrite dans `docs/architecture/agent-framework.md`.

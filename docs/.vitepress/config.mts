@@ -3,6 +3,7 @@ import { withMermaid } from 'vitepress-plugin-mermaid'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { githubSlug } from './github-slug.mjs'
 
 const contentRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -19,6 +20,7 @@ const SECTIONS = [
   { dir: 'operations', label: 'Exploitation', collapsed: true },
   { dir: 'compliance', label: 'Conformité', collapsed: true },
   { dir: 'licensing', label: 'Licences et SBOM', collapsed: true },
+  { dir: 'ui', label: 'Interfaces (UI/UX)', collapsed: true },
 ]
 
 /**
@@ -79,16 +81,26 @@ function headingOf(file: string): string {
   return match ? match[1].trim() : path.basename(file, '.md')
 }
 
-/** Pages d'un dossier, la page d'index en tête, le gabarit d'ADR exclu. */
+/**
+ * Pages d'un dossier, la page d'index en tête, le gabarit d'ADR exclu. Un
+ * sous-dossier qui a sa page d'index y figure par celle-ci (`ui/reference-screens/`) ;
+ * ses autres pages restent atteintes par les liens de cet index.
+ */
 function itemsOf(dir: string) {
   const absolute = path.join(contentRoot, dir)
   return fs
-    .readdirSync(absolute)
-    .filter((file) => file.endsWith('.md') && file !== 'template.md')
+    .readdirSync(absolute, { withFileTypes: true })
+    .flatMap((entry) => {
+      if (entry.isFile() && entry.name.endsWith('.md') && entry.name !== 'template.md') {
+        return [entry.name]
+      }
+      const index = `${entry.name}/index.md`
+      return entry.isDirectory() && fs.existsSync(path.join(absolute, index)) ? [index] : []
+    })
     .sort((a, b) => (a === 'index.md' ? -1 : b === 'index.md' ? 1 : a.localeCompare(b)))
     .map((file) => ({
       text: headingOf(path.join(absolute, file)),
-      link: `/${dir}/${file === 'index.md' ? '' : file.replace(/\.md$/, '')}`,
+      link: `/${dir}/${file.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '')}`,
     }))
 }
 
@@ -99,6 +111,8 @@ export default withMermaid(
     description:
       'Documentation du PAM open source OpenBastion : accès à privilèges proxifiés, enregistrés et audités.',
     cleanUrls: true,
+    // Ancres au format GitHub, celui des liens écrits dans le dépôt amont.
+    markdown: { anchor: { slugify: githubSlug } },
     lastUpdated: true,
     head: [
       ['meta', { name: 'theme-color', content: '#0f766e' }],

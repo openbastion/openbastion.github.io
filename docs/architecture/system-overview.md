@@ -211,6 +211,40 @@ sequenceDiagram
     Note over VLT,PXY: Le secret est détenu en mémoire<br/>uniquement par le proxy, purgé après usage
 ```
 
+## Flux illustratif : tunnel local SSH borné (ADR-0204)
+
+```mermaid
+sequenceDiagram
+    participant U as Opérateur
+    participant GW as API Gateway
+    participant AUTHZ as Authorization Service
+    participant BRK as Session Broker
+    participant VLT as Password Vault
+    participant PXY as SSH Proxy
+    participant DNS as DNS côté proxy
+    participant TGT as Destination TCP
+    participant AUD as Audit Service
+
+    U->>GW: Demande une session SSH
+    BRK->>AUTHZ: session:tunnel:open sur ssh-tunnel:account:{id}
+    AUTHZ-->>BRK: Capacité accordée ou refusée
+    BRK->>VLT: Lire l'allowlist exacte du compte
+    VLT-->>BRK: Liste hôte/port (vide par défaut)
+    BRK->>PXY: Ticket + acteur + compte + capacité signée + allowlist
+    U->>PXY: Ouvrir un canal direct-tcpip (hôte, port)
+    PXY->>PXY: Vérifier ticket, capacité et couple hôte/port exact
+    PXY->>DNS: Résoudre le nom côté serveur
+    DNS-->>PXY: Toutes les adresses candidates
+    PXY->>PXY: Refuser toute réponse spéciale/interdite, figer une IP
+    PXY->>TGT: Connexion TCP vers l'IP validée
+    PXY->>AUD: session.tunnel_opened (acquittement obligatoire)
+    PXY->>TGT: Relais TCP opaque, borné en débit et en durée
+    PXY->>AUD: session.tunnel_closed (octets, durée, statut)
+    Note over PXY,TGT: Le contenu n'est ni enregistré ni inspecté ; seuls les métadonnées de cycle de vie sont auditées.
+```
+
+La politique est figée dans le ticket : une modification s'applique aux tickets suivants ; révoquer la session pour fermer les canaux existants. `-D` reste borné par la même allowlist exacte. Le proxy ne peut pas distinguer un flux applicatif d'un handshake SSH sur une destination autorisée (`ProxyJump`) sans inspection du contenu ; ne pas inscrire de serveur SSH dans l'allowlist si cette possibilité est indésirable.
+
 ## Le double bus : NATS + Kafka
 
 | Bus | Usage | Justification |
@@ -228,7 +262,7 @@ sequenceDiagram
 | UI Web (Admin UI, User Portal) | React, TypeScript, Vite |
 | Client desktop | Tauri |
 | Base de données relationnelle | PostgreSQL |
-| Cache | Redis |
+| Cache et coordination éphémère | Redis (instances dédiées par usage : cache d'une part, registre partagé SSH Web éphémère d'autre part, ADR-0215) |
 | Recherche | Déchiffrement à la volée, borné (ADR-0080) ; pas d'OpenSearch |
 | Bus temps réel | NATS |
 | Streaming durable | Kafka |
@@ -243,7 +277,7 @@ sequenceDiagram
 ## Exigences non fonctionnelles (aperçu)
 
 Ces points seront détaillés dans les guides `docs/deployment/high-availability.md` et `docs/deployment/disaster-recovery.md` ; à ce stade, ils orientent déjà des choix structurants :
-- **Haute disponibilité** : tous les microservices sont conçus stateless-first, état externalisé (PostgreSQL, Redis, stockage objet S3-compatible), permettant réplication horizontale.
+- **Haute disponibilité** : tous les microservices sont conçus stateless-first, état externalisé (PostgreSQL, Redis, stockage objet S3-compatible), permettant réplication horizontale. Redis porte aussi le registre éphémère des rattachements SSH Web ; une perte de ce registre ferme les relais navigateur et bloque les nouveaux rattachements (ADR-0215).
 - **Scalabilité** : la couche proxy est le composant le plus consommateur en ressources (sessions actives) — dimensionnement indépendant du reste du système.
 - **Reprise d'activité** : la séparation Vault / Audit / Session store permet des stratégies de sauvegarde et de restauration différenciées selon la criticité.
 

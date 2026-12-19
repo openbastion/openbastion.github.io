@@ -2,15 +2,15 @@ openapi: 3.1.0
 info:
   title: OpenBastion REST API
   version: "0.1.0-mvp"
-  summary: API publique OpenBastion — périmètre MVP
+  summary: API publique OpenBastion — MVP et contrats planifiés
   license:
     name: AGPL-3.0
     identifier: AGPL-3.0-only
   description: >
-    API REST de la plateforme PAM OpenBastion. Ce document ne couvre que le
-    périmètre MVP (voir docs/roadmap.md). Les endpoints liés aux
-    protocoles hors SSH, au Workflow Service et au MFA Service natif seront
-    ajoutés en v0.0.1 sans rupture de compatibilité sur ce préfixe /v1.
+    API REST de la plateforme PAM OpenBastion. Ce document décrit les routes
+    livrées et les contrats planifiés ; le statut de disponibilité est précisé
+    dans la description de chaque opération. Les ajouts restent compatibles
+    sous le préfixe /v1 ; voir docs/roadmap.md.
 
 servers:
   - url: "https://{host}/api/v1"
@@ -23,10 +23,13 @@ security:
 
 tags:
   - name: auth
+  - name: identity
   - name: sessions
+  - name: approval-hierarchy
   - name: vault
   - name: policies
   - name: audit
+  - name: snippets
 
 paths:
   /auth/login:
@@ -64,6 +67,11 @@ paths:
             (`CLIENT_LOGIN_BURST`, `CLIENT_LOGIN_RATE_PER_MINUTE`). La demande
             n'atteint pas l'Authentication Service. Le corps est un texte
             (« too many login attempts »), pas l'enveloppe `Error`.
+            Aussi (ADR-0181) : un identifiant verrouillé après trop d'échecs répond
+            `429`, avec `Retry-After` et `{"error": "locked", "retryAfter": N}` en JSON. La
+            réponse est la même qu'un compte existe ou non, et vaut même pour un bon mot de
+            passe. Le même `429` répond à `/auth/ldap/login` et aux routes du second facteur
+            (`/auth/mfa/*`) tant que l'identifiant du défi est verrouillé.
           headers:
             Retry-After:
               description: Secondes à attendre avant qu'une tentative soit de nouveau acceptée.
@@ -71,6 +79,13 @@ paths:
           content:
             text/plain:
               schema: { type: string }
+            application/json:
+              schema:
+                type: object
+                required: [error, retryAfter]
+                properties:
+                  error: { type: string, enum: [locked] }
+                  retryAfter: { type: integer, minimum: 1 }
 
   /auth/oidc:
     get:
@@ -107,7 +122,9 @@ paths:
         valables 10 minutes et à usage unique. La tentative retient son
         fournisseur : le retour ne s'échange que chez lui. Corps facultatif avec
         un seul fournisseur ; `provider` obligatoire dès qu'il y en a plusieurs.
-        Compte dans le budget de connexion par adresse, comme `/auth/login`.
+        La tentative retient aussi son application (ADR-0169) : l'URL de retour
+        est celle que la configuration déclare pour elle, jamais lue dans la
+        requête. Compte dans le budget de connexion par adresse, comme `/auth/login`.
       security: []
       requestBody:
         required: false
@@ -118,6 +135,11 @@ paths:
               additionalProperties: false
               properties:
                 provider: { type: string, pattern: "^[a-z0-9-]{1,32}$", description: "L'identifiant d'une entrée de `GET /auth/oidc`" }
+                application:
+                  type: string
+                  enum: [admin-ui, user-portal]
+                  description: "L'application où la connexion revient (ADR-0169) ; absente, `admin-ui`"
+                loginHint: { type: string, maxLength: 256, description: "ADR-0180 : l'identifiant saisi, transmis au fournisseur comme `login_hint` (256 octets au plus, sans caractère de contrôle, `400` sinon). Une indication : le compte reste celui que le fournisseur garantit" }
       responses:
         "200":
           description: L'URL d'autorisation
@@ -128,8 +150,8 @@ paths:
                 required: [authorizationUrl]
                 properties:
                   authorizationUrl: { type: string, format: uri }
-        "400": { description: Plusieurs fournisseurs et aucun nommé, ou un identifiant inconnu }
-        "404": { description: La connexion fédérée n'est pas configurée }
+        "400": { description: "Plusieurs fournisseurs et aucun nommé, un identifiant inconnu, une application inconnue, ou un `loginHint` de plus de 256 octets ou avec un caractère de contrôle" }
+        "404": { description: La connexion fédérée n'est pas configurée, ou le fournisseur n'est pas offert à cette application (pas d'URL de retour déclarée pour elle ; rien n'est enregistré) }
         "429": { description: Budget de connexion de l'adresse épuisé (`Retry-After`) }
 
   /auth/oidc/callback:
@@ -140,7 +162,10 @@ paths:
         Le client renvoie le `code` et le `state` que le fournisseur a ajoutés à
         l'URL de retour. Le jeton d'identité est vérifié champ par champ ; les
         rôles viennent de la table des groupes déclarée (`OIDC_ROLE_MAP_FILE`),
-        jamais du fournisseur. Le compte s'appelle `oidc:<sub>`.
+        jamais du fournisseur. Le compte s'appelle `oidc:<sub>`. Le code
+        s'échange avec l'URL de retour de l'application de la tentative ; une
+        page de retour d'une autre application est refusée (`401`), et la
+        tentative est consommée (ADR-0169).
       security: []
       requestBody:
         required: true
@@ -152,6 +177,10 @@ paths:
               properties:
                 code: { type: string }
                 state: { type: string }
+                application:
+                  type: string
+                  enum: [admin-ui, user-portal]
+                  description: "L'application dont la page de retour reçoit le code (ADR-0169) ; absente, `admin-ui`"
       responses:
         "200":
           description: Le jeton OpenBastion, comme `/auth/login`
@@ -244,6 +273,10 @@ paths:
       responses:
         "200":
           description: Le jeton OpenBastion, comme `/auth/login`
+          headers:
+            Set-Cookie:
+              description: "Présent uniquement si trustDevice=true : cookie ob_trusted_device HttpOnly, SameSite=Strict, Path=/auth, Secure en HTTPS, durée bornée par MFA_TRUST_DEVICE_DAYS."
+              schema: { type: string }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/TokenPair" }
@@ -273,6 +306,7 @@ paths:
                 challenge: { type: string }
                 enrollmentCode: { type: string }
                 factor: { type: string, enum: [totp, webauthn], default: totp, description: "ADR-0065 : webauthn rend les options de navigator.credentials.create" }
+                kind: { type: string, enum: [security-key, passkey], default: security-key, description: "ADR-0176, avec `webauthn` seulement : `passkey` exige un identifiant résidant et la vérification de l'utilisateur (UP et UV dans la réponse, sinon 401) ; `404` si `WEBAUTHN_PASSKEY_LOGIN` n'est pas `on` ; une autre valeur, ou `passkey` avec `totp`, `400`" }
       responses:
         "200":
           description: Le secret, à recopier dans l'application d'authentification
@@ -327,9 +361,15 @@ paths:
               properties:
                 challenge: { type: string }
                 credential: { type: object, description: "PublicKeyCredential en JSON (base64url)" }
+                trustDevice: { type: boolean, default: false, description: "ADR-0178 : après vérification réussie, demander à la Gateway le cookie HttpOnly ob_trusted_device" }
+                deviceName: { type: string, maxLength: 64, description: "Nom facultatif du navigateur de confiance" }
       responses:
         "200":
           description: Le jeton OpenBastion
+          headers:
+            Set-Cookie:
+              description: "Présent uniquement si trustDevice=true : cookie ob_trusted_device HttpOnly, SameSite=Strict, Path=/auth, Secure en HTTPS, durée bornée par MFA_TRUST_DEVICE_DAYS."
+              schema: { type: string }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/TokenPair" }
@@ -360,6 +400,7 @@ paths:
                 challenge: { type: string }
                 credential: { type: object }
                 enrollmentCode: { type: string }
+                kind: { type: string, enum: [security-key, passkey], default: security-key, description: "ADR-0176 : le genre de la clé ajoutée, comme à l'enrôlement" }
       responses:
         "200":
           description: Les options de navigator.credentials.create, la clé actuelle exclue
@@ -388,13 +429,21 @@ paths:
               properties:
                 challenge: { type: string }
                 credential: { type: object, description: "La réponse de navigator.credentials.create, en JSON (base64url)" }
+                deviceName:
+                  type: string
+                  maxLength: 64
+                  description: >
+                    Facultatif (ADR-0175) : le nom que le titulaire donne à la clé. Normalisé (NFC,
+                    espaces des deux bouts retirés), 1 à 64 caractères, sans caractère de contrôle,
+                    de format ni séparateur de ligne ou de paragraphe. Hors de ces bornes, 400 : rien
+                    n'est consommé, le même défi et le même code terminent l'enrôlement.
       responses:
         "200":
           description: Le jeton OpenBastion
           content:
             application/json:
               schema: { $ref: "#/components/schemas/TokenPair" }
-        "400": { description: "credential n'est pas un objet" }
+        "400": { description: "credential n'est pas un objet, ou deviceName hors des bornes" }
         "401": { description: Défi inconnu, expiré ou épuisé ; attestation refusée ; code d'enrôlement utilisé ou remplacé entre-temps }
         "429": { description: Budget de connexion de l'adresse épuisé (`Retry-After`) }
 
@@ -429,36 +478,691 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/User" }
 
+  /auth/me/capabilities:
+    get:
+      tags: [auth]
+      summary: Capacités de l'Admin UI pour l'appelant (ADR-0131)
+      description: |
+        Indique, pour l'appelant authentifié et ses seuls rôles vérifiés, quelles fonctions de
+        l'Admin UI ses politiques lui ouvrent : une page sans aucune capacité est absente, une
+        action non autorisée est grisée. C'est une image des politiques, jamais une autorisation :
+        chaque route reste décidée par le service Authorization sur sa propre ressource, et une
+        capacité vraie peut encore être refusée sur une ressource précise. Une capacité est vraie
+        quand l'action est permise sur au moins une ressource de son périmètre (une politique sur
+        un seul compte suffit). Aucun paramètre ; liste de noms fermée, d'autres noms peuvent
+        s'ajouter.
+      responses:
+        "200":
+          description: Une valeur par capacité du catalogue
+          headers:
+            Cache-Control: { schema: { type: string, enum: ["no-store"] } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Capabilities" }
+        "400": { description: Un paramètre de requête a été fourni }
+        "401": { description: Jeton absent ou invalide }
+        "405": { description: Méthode autre que GET }
+        "503": { description: "Le service Authorization n'a pas répondu comme attendu : l'Admin UI grise alors toutes les actions" }
+
+  /auth/discover:
+    post:
+      tags: [auth]
+      summary: Oriente un identifiant vers le fournisseur OIDC de son domaine (ADR-0180)
+      description: >
+        La réponse ne dépend que de l'identifiant, de l'application et des domaines
+        déclarés (`OIDC_DOMAINS`, `domains` du fichier des fournisseurs) : aucun compte
+        n'est cherché, aucune base n'est lue. `oidc` quand l'identifiant a la forme
+        `local@domaine` et que le domaine, en minuscules ASCII, est exactement un domaine
+        déclaré par un fournisseur offert à cette application ; `password` sinon. Une
+        indication, jamais une obligation : la connexion par mot de passe reste ouverte au
+        même nom. Budget de requêtes par adresse, pas celui des connexions. Rien n'est
+        écrit, ni à l'audit ni dans un journal. `Cache-Control: no-store`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identifier]
+              properties:
+                identifier: { type: string, maxLength: 256 }
+                application:
+                  type: string
+                  enum: [admin-ui, user-portal]
+                  description: "L'application de la connexion (ADR-0169) ; absente, `admin-ui`. Un fournisseur sans URL de retour pour elle n'est pas proposé"
+      responses:
+        "200":
+          description: La méthode, toujours `200`
+          headers:
+            Cache-Control: { schema: { type: string, enum: ["no-store"] } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [method]
+                properties:
+                  method: { type: string, enum: [oidc, password] }
+                  provider: { type: string, description: "Présent avec `oidc` seulement : l'identifiant du fournisseur, à passer à `/auth/oidc/start` (`\"\"` pour celui des variables `OIDC_*`)" }
+        "400": { description: "Identifiant absent ou de plus de 256 octets, ou application inconnue" }
+        "429": { description: Budget de requêtes de l'adresse épuisé (`Retry-After`) }
+        "503": { description: "Le service Authentication n'a pas répondu, ou pas sous l'une des deux formes" }
+
+  /auth/passkey:
+    get:
+      tags: [auth]
+      summary: Indique si la connexion par passkey est activée (ADR-0176)
+      description: >
+        Public, sans authentification ni information de compte. La Gateway lit strictement
+        le booléen du service Authentication et conserve brièvement la réponse en cache ;
+        une indisponibilité ou une réponse hors contrat donne 503. Le client ne montre
+        l'action de connexion par passkey que si `enabled` vaut exactement `true`.
+      security: []
+      responses:
+        "200":
+          description: Capacité de connexion par passkey
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled]
+                properties:
+                  enabled: { type: boolean }
+        "503": { description: Service Authentication indisponible ou réponse hors contrat }
+
+  /auth/passkey/start:
+    post:
+      tags: [auth]
+      summary: Ouvre une connexion par passkey, sans identifiant (ADR-0176)
+      description: >
+        Livré (ADR-0176 ; `WEBAUTHN_PASSKEY_LOGIN=on`). Le corps est `{}` : la Gateway ne
+        relaie aucun champ. Les options de `navigator.credentials.get`, sans
+        `allowCredentials`, avec `userVerification: required`. Le défi n'est lié à aucun
+        compte, vaut 5 minutes et sert une fois ; 10 000 connexions au plus en cours (au-delà,
+        `503` et `Retry-After`). Budget de connexion par adresse.
+      security: []
+      responses:
+        "200":
+          description: Le défi et les options
+          headers:
+            Cache-Control: { schema: { type: string, enum: ["no-store"] } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challenge, expiresIn, webauthn]
+                properties:
+                  challenge: { type: string }
+                  expiresIn: { type: integer, description: secondes }
+                  webauthn: { type: object, description: "Les options de navigator.credentials.get" }
+        "404": { description: La connexion par passkey n'est pas activée }
+        "429": { description: Budget de connexion de l'adresse épuisé (`Retry-After`) }
+        "503": { description: "Trop de connexions par passkey en cours (`Retry-After: 60`), ou service indisponible" }
+
+  /auth/passkey/verify:
+    post:
+      tags: [auth]
+      summary: Termine une connexion par passkey (ADR-0176)
+      description: >
+        Livré (ADR-0176). Seuls `challenge` et `credential` (un objet) sont relayés.
+        Vérifiés : origine, `rpId`, défi, signature,
+        compteur, drapeaux UP et UV, clé de type passkey, `userHandle` du compte qui la
+        détient, compte non désactivé ; pour un compte d'annuaire, l'entrée relue par le
+        compte de service. Un compte OIDC est refusé. Satisfait les rôles qui exigent le
+        second facteur, stricts compris. L'audit (`auth.login_passkey`) avant le jeton.
+        Passe le verrou d'un identifiant (ADR-0181).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge, credential]
+              properties:
+                challenge: { type: string }
+                credential: { type: object, description: "La réponse de navigator.credentials.get" }
+      responses:
+        "200":
+          description: Le jeton OpenBastion
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenPair" }
+        "401": { description: Refus, sans détail (défi, signature, drapeaux, clé, compte) }
+        "404": { description: La connexion par passkey n'est pas activée }
+        "400": { description: "Corps illisible, ou `credential` qui n'est pas un objet" }
+        "429": { description: Budget de connexion de l'adresse épuisé (`Retry-After`) }
+        "503": { description: L'annuaire d'un compte d'annuaire ne répond pas, ou l'audit refuse }
+
+  /auth/mfa/recovery/verify:
+    post:
+      tags: [auth]
+      summary: Termine une connexion par un code de récupération (ADR-0177)
+      description: >
+        Livré (ADR-0177 ; `MFA_RECOVERY_CODES=on`). Dans le défi d'une connexion dont le mot
+        de passe était bon, quand le défi annonce `recovery`. Le code est consommé une fois,
+        par une mise à jour conditionnelle : deux connexions au même instant n'en usent
+        qu'une. Jamais pour un rôle strict. Un code faux compte un essai du défi et un échec
+        de l'identifiant (ADR-0181) ; il prend aussi au budget de connexion de l'adresse.
+        L'audit (`auth.login_recovery_code`, avec le nombre restant) avant le jeton ; un code
+        juste dont l'audit refuse est consommé sans jeton (fail-closed).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge, code]
+              properties:
+                challenge: { type: string }
+                code: { type: string, description: "16 caractères base32, tirets et espaces ignorés" }
+      responses:
+        "200":
+          description: Le jeton OpenBastion
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenPair" }
+        "401": { description: Défi inconnu, expiré ou épuisé ; code faux ou déjà utilisé ; rôle strict }
+        "404": { description: Les codes de récupération ne sont pas activés }
+        "429": { description: Budget de connexion de l'adresse épuisé, ou identifiant verrouillé (`Retry-After`) }
+        "503": { description: L'audit refuse ; aucun jeton }
+
+  /auth/mfa/push/start:
+    post:
+      tags: [auth]
+      summary: Demande l'approbation de la connexion à une session ouverte du même compte (ADR-0179)
+      description: >
+        Livré (ADR-0179 ; `MFA_PUSH_APPROVAL=on`). Quand le défi annonce `push`. L'application
+        est déduite par la Gateway du Referer same-origin (`/portal/` pour le portail, sinon Admin UI) ; l'adresse source
+        est ajoutée par la Gateway, jamais par le client.
+        Rend le nombre de deux chiffres à afficher. La demande vaut 2 minutes ; au plus 3
+        par défi, une seule en attente par compte. Budget de connexion par adresse.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge]
+              properties:
+                challenge: { type: string }
+      responses:
+        "200":
+          description: Le nombre à afficher
+          headers:
+            Cache-Control: { schema: { type: string, enum: ["no-store"] } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [number, expiresIn]
+                properties:
+                  number: { type: string, pattern: "^[0-9]{2}$" }
+                  expiresIn: { type: integer, description: secondes }
+        "401": { description: Défi inconnu, expiré ou épuisé, ou rôle strict }
+        "404": { description: Approbation de connexion désactivée }
+        "409": { description: Une décision d'approbation est déjà en cours pour ce compte }
+        "429": { description: Budget de connexion de l'adresse ou trois demandes par défi épuisés (`Retry-After`) }
+        "503": { description: Audit ou stockage indisponible ; aucune demande active }
+
+  /auth/mfa/push/poll:
+    post:
+      tags: [auth]
+      summary: Attend la décision sur une demande d'approbation (ADR-0179)
+      description: >
+        Livré (ADR-0179). Au plus une interrogation par seconde et par défi. Le jeton est
+        émis seulement après audit (`auth.login`, `second_factor: push`, approbateur) ; une
+        décision approuvée ne peut être consommée qu'une fois.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge]
+              properties:
+                challenge: { type: string }
+      responses:
+        "200":
+          description: Approuvée — le jeton OpenBastion
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenPair" }
+        "202": { description: "Pas encore décidée : `{status: pending}`" }
+        "401": { description: Refusée, expirée, close par un nombre faux, ou défi inconnu }
+        "429": { description: Plus d'une interrogation par seconde (`Retry-After`) }
+
+  /auth/me/login-approvals:
+    get:
+      tags: [auth]
+      summary: La demande d'approbation en attente pour le compte de l'appelant (ADR-0179)
+      description: >
+        Livré (ADR-0179). Le compte vient du jeton vérifié. Jamais le nombre.
+        L'Admin UI et le portail l'interrogent toutes les 10 secondes.
+      responses:
+        "200":
+          description: Zéro ou une demande
+          headers:
+            Cache-Control: { schema: { type: string, enum: ["no-store"] } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 1
+                    items:
+                      type: object
+                      required: [id, requestedAt, expiresAt, application, sourceAddress]
+                      properties:
+                        id: { type: string }
+                        requestedAt: { type: string, format: date-time }
+                        expiresAt: { type: string, format: date-time }
+                        application: { type: string, enum: [admin, user, unknown] }
+                        sourceAddress: { type: string, description: "L'adresse d'où vient la connexion, telle que la Gateway la voit" }
+        "401": { description: Jeton absent ou invalide }
+        "503": { description: "Réponse interne absente, refusée ou hors forme (champ inconnu, plus d'une demande, valeur JSON en trop) ; c'est aussi la réponse quand MFA_PUSH_APPROVAL n'est pas activé" }
+
+  /auth/me/login-approvals/{approvalId}:
+    post:
+      tags: [auth]
+      summary: Approuve ou refuse une connexion en recopiant son nombre (ADR-0179)
+      description: >
+        Livré (ADR-0179). Une approbation exige le bon nombre ; un nombre faux
+        vaut un refus et clôt la demande. Écrit à l'audit avant d'agir.
+      parameters:
+        - { name: approvalId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [approve, deny] }
+                number: { type: string, pattern: "^[0-9]{2}$", description: "Exigé pour approve" }
+      responses:
+        "204": { description: Décision prise }
+        "401": { description: Jeton absent ou invalide }
+        "404": { description: Aucune demande en attente de cet identifiant pour ce compte, ou approbation désactivée }
+        "503": { description: L'audit refuse ; rien n'est décidé }
+
+  /auth/me/devices:
+    get:
+      tags: [auth]
+      summary: Les moyens de connexion du compte de l'appelant (ADR-0175)
+      description: >
+        Livré (ADR-0175, ADR-0178) pour les clés de sécurité (`security-key`), passkeys et appareils
+        de confiance (`trusted-device`), de la plus ancienne à la plus récente ; `id` est opaque,
+        jamais un secret ni l'identifiant WebAuthn.
+        `recoveryCodes` (ADR-0177, livré) : le nombre restant et la date de génération, jamais
+        un code ; présent seulement quand `MFA_RECOVERY_CODES=on` et que le compte en a déjà
+        généré. `passkey` (ADR-0176, livré) avec ses drapeaux `backupEligible` et `backedUp` —
+        une passkey synchronisée par son fournisseur se montre comme telle ; une réponse interne
+        où `backedUp` est vrai sans `backupEligible` est hors contrat. Pour un appareil de confiance,
+        `expiresAt` est présent et fixe. Le compte est toujours celui du jeton ;
+        un compte désactivé ou supprimé depuis reçoit 401. Toute réponse interne hors contrat
+        (la liste d'un autre compte comprise) est un 503, jamais une liste partielle.
+      responses:
+        "200":
+          description: Les moyens
+          headers:
+            Cache-Control: { schema: { type: string, enum: ["no-store"] } }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  devices:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, kind, name, createdAt, backupEligible, backedUp]
+                      properties:
+                        id: { type: string, description: opaque }
+                        kind: { type: string, enum: [security-key, passkey, trusted-device] }
+                        name: { type: string, maxLength: 64 }
+                        createdAt: { type: string, format: date-time }
+                        lastUsedAt: { type: string, format: date-time }
+                        expiresAt: { type: string, format: date-time, description: Appareil de confiance seulement }
+                        backupEligible: { type: boolean, description: "WebAuthn : drapeau BE lu à l'enrôlement ; false pour un appareil de confiance" }
+                        backedUp: { type: boolean, description: "WebAuthn : drapeau BS relu à chaque connexion ; false pour un appareil de confiance" }
+                      allOf:
+                        - if:
+                            properties:
+                              kind: { type: string, enum: [security-key, passkey, trusted-device] }
+                          then:
+                            required: [backupEligible, backedUp]
+                        - if:
+                            properties:
+                              kind: { type: string, enum: [trusted-device] }
+                          then:
+                            required: [expiresAt]
+                  recoveryCodes:
+                    type: object
+                    required: [remaining, createdAt]
+                    properties:
+                      remaining: { type: integer, minimum: 0, maximum: 10 }
+                      createdAt: { type: string, format: date-time }
+        "401": { description: Jeton absent ou invalide, ou compte désactivé ou supprimé }
+        "503": { description: Service d'authentification indisponible ou réponse hors contrat }
+
+  /auth/me/devices/{deviceId}:
+    patch:
+      tags: [auth]
+      summary: Renomme un moyen de connexion (ADR-0175)
+      description: >
+        Livré (ADR-0175). 1 à 64 caractères après NFC et retrait des espaces des deux bouts,
+        sans caractère de contrôle (Cc), de format (Cf, dont les surcharges bidirectionnelles)
+        ni séparateur de ligne ou de paragraphe (Zl, Zp). Seul `name` est lu. Écrit à l'audit
+        (`auth.device_renamed`, ancien et nouveau nom) avant d'être appliqué : sans audit,
+        rien n'est renommé.
+      parameters:
+        - { name: deviceId, in: path, required: true, schema: { type: string, pattern: "^k_[A-Za-z0-9_-]{22}$" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 64 }
+      responses:
+        "204": { description: Renommé }
+        "400": { description: Nom hors des bornes }
+        "401": { description: Jeton absent ou invalide }
+        "404": { description: Aucun moyen de cet identifiant pour ce compte }
+        "503": { description: L'audit refuse ; rien n'est renommé }
+    delete:
+      tags: [auth]
+      summary: Retire la confiance d'un appareil (ADR-0178)
+      description: >
+        Livré (ADR-0178). Seulement un appareil de confiance dont l'identifiant porte le préfixe t_ ;
+        une clé ou une passkey se révoque par l'administrateur (ADR-0066). L'identité vient du jeton
+        vérifié, jamais du corps ou d'un paramètre de requête. Écrit à l'audit avant d'agir.
+      parameters:
+        - { name: deviceId, in: path, required: true, schema: { type: string, pattern: "^t_[A-Za-z0-9_-]{22}$" } }
+      responses:
+        "204": { description: Confiance retirée }
+        "401": { description: Jeton absent ou invalide }
+        "404": { description: Aucun appareil de confiance de cet identifiant pour ce compte }
+        "503": { description: L'audit refuse ; rien n'est retiré }
+
+  /auth/me/recovery-codes/start:
+    post:
+      tags: [auth]
+      summary: Ouvre la preuve de second facteur qui précède la génération des codes (ADR-0177)
+      description: >
+        Livré (ADR-0177). Un défi lié au compte du jeton, sur les facteurs qu'il détient
+        (jamais un code de récupération). 5 minutes, 5 essais ; aucun paramètre ni corps lu.
+      responses:
+        "200":
+          description: Le défi, comme celui d'une connexion
+          headers:
+            Cache-Control: { schema: { type: string, enum: ["no-store"] } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challenge, expiresIn, factors]
+                properties:
+                  challenge: { type: string, maxLength: 128 }
+                  expiresIn: { type: integer, minimum: 1, maximum: 600 }
+                  factors: { type: array, minItems: 1, maxItems: 2, items: { type: string, enum: [totp, webauthn] } }
+                  webauthn: { type: object }
+        "401": { description: Jeton absent ou invalide }
+        "403": { description: Compte désactivé ou supprimé depuis le jeton }
+        "404": { description: Les codes de récupération ne sont pas activés }
+        "409": { description: Le compte porte un rôle strict, ou n'a aucun second facteur }
+        "503": { description: Service d'authentification indisponible ou réponse hors contrat }
+
+  /auth/me/recovery-codes:
+    post:
+      tags: [auth]
+      summary: Génère dix codes de récupération, qui remplacent les précédents (ADR-0177)
+      description: >
+        Livré (ADR-0177). Après la preuve de `/auth/me/recovery-codes/start` : `code` (TOTP)
+        ou `credential` (WebAuthn), le corps est reconstruit par la Gateway. Rendus une seule
+        fois, chacun en quatre groupes de quatre caractères base32 de Crockford. Écrit à
+        l'audit (`auth.recovery_codes_generated`) avant d'être rendus. Prend au budget de
+        connexion de l'adresse ; une preuve fausse compte un essai du défi et un échec du
+        compte (ADR-0181).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge]
+              properties:
+                challenge: { type: string }
+                code: { type: string, description: TOTP }
+                credential: { type: object, description: "WebAuthn : la réponse de navigator.credentials.get" }
+      responses:
+        "200":
+          description: Les dix codes
+          headers:
+            Cache-Control: { schema: { type: string, enum: ["no-store"] } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [codes]
+                properties:
+                  codes: { type: array, minItems: 10, maxItems: 10, items: { type: string } }
+        "400": { description: "Corps hors contrat : ni `code` ni `credential`, champ inconnu, valeur hors bornes" }
+        "401": { description: Jeton absent ou invalide }
+        "403": { description: "Preuve refusée : défi inconnu, expiré, épuisé ou d'un autre compte, code ou signature faux" }
+        "404": { description: Les codes de récupération ne sont pas activés }
+        "409": { description: Le compte porte désormais un rôle strict }
+        "429": { description: Budget de connexion de l'adresse épuisé, ou compte verrouillé (`Retry-After`) }
+        "503": { description: L'audit refuse ; aucun code n'est rendu }
+
+  /approval-hierarchy:
+    get:
+      tags: [approval-hierarchy]
+      summary: Liste les relations hiérarchiques (lecture globale)
+      description: >
+        Route publique implémentée selon ADR-0138. Exige
+        `approval-hierarchy:read` sur `approval-hierarchy:all`. Sans cette
+        permission, utiliser les lectures ciblées du supérieur ou des rapports.
+        `managerUserId` filtre les relations d'un supérieur direct et exige
+        `approval-hierarchy:read` sur `approval-hierarchy:reports:{managerUserId}` ;
+        sans filtre, la page porte sur toutes les relations et exige la permission
+        sur `approval-hierarchy:all`. Les identifiants sont opaques et aucune
+        donnée de profil, de rôle ou d'annuaire n'est exposée.
+      parameters:
+        - name: managerUserId
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+      responses:
+        "200":
+          description: Page de relations hiérarchiques
+          headers:
+            ETag:
+              schema: { type: string, example: '"hierarchy-43"' }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalHierarchyList" }
+        "401": { description: Non authentifié. }
+        "403": { description: Permission de lecture globale absente. }
+        "503": { description: Workflow Service indisponible. }
+
+  /approval-hierarchy/users/{userId}/manager:
+    parameters:
+      - $ref: "#/components/parameters/UserId"
+    get:
+      tags: [approval-hierarchy]
+      summary: Lit le supérieur hiérarchique direct d'un utilisateur
+      description: >
+        Route publique implémentée selon ADR-0138. Exige
+        `approval-hierarchy:read` sur `approval-hierarchy:user:{userId}` ou
+        `approval-hierarchy:all`. La réponse n'expose aucune donnée d'annuaire.
+        L'ETag porte la révision globale de la hiérarchie.
+      responses:
+        "200":
+          description: Relation présente ou absente (`manager` vaut null si absente)
+          headers:
+            ETag:
+              schema: { type: string, example: '"hierarchy-42"' }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalHierarchyManagerView" }
+        "401": { description: Non authentifié. }
+        "403": { description: Permission de lecture absente. }
+        "404": { description: Utilisateur inconnu ou inactif, sans divulgation hors permission. }
+        "503": { description: Authentication, Authorization ou Workflow Service indisponible. }
+    put:
+      tags: [approval-hierarchy]
+      summary: Crée ou remplace le supérieur direct d'un utilisateur
+      description: >
+        Route publique implémentée selon ADR-0138. Exige
+        `approval-hierarchy:manage` sur `approval-hierarchy:user:{userId}` ou
+        `approval-hierarchy:all`. `If-Match` est obligatoire et doit contenir
+        l'ETag de la révision globale courante. Les deux utilisateurs doivent
+        être actifs ; auto-référence et cycle sont refusés. Le principal est
+        tiré du JWT vérifié, jamais du corps.
+      parameters:
+        - $ref: "#/components/parameters/HierarchyIfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SetApprovalManagerRequest" }
+      responses:
+        "200":
+          description: Relation enregistrée
+          headers:
+            ETag:
+              schema: { type: string, example: '"hierarchy-43"' }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalHierarchyManager" }
+        "400": { description: Corps invalide ou If-Match absent/mal formé. }
+        "401": { description: Non authentifié. }
+        "403": { description: Permission de gestion absente. }
+        "404": { description: Utilisateur inexistant ou inactif. }
+        "409": { description: Révision périmée, auto-référence ou cycle détecté. }
+        "503": { description: Authentication, Authorization, Audit ou Workflow Service indisponible ; aucune mutation. }
+    delete:
+      tags: [approval-hierarchy]
+      summary: Supprime le supérieur direct d'un utilisateur
+      description: >
+        Route publique implémentée selon ADR-0138. Exige
+        `approval-hierarchy:manage` et l'ETag courant dans `If-Match`.
+        L'opération est auditée avant mutation ; les demandes en attente
+        conservent leur instantané d'approbateur.
+      parameters:
+        - $ref: "#/components/parameters/HierarchyIfMatch"
+      responses:
+        "200":
+          description: Relation supprimée ; la nouvelle révision globale est retournée.
+          headers:
+            ETag:
+              description: Nouvelle révision globale de la hiérarchie.
+              schema: { type: string, example: '\"hierarchy-44\"' }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalHierarchyDelete" }
+        "400": { description: If-Match absent ou mal formé. }
+        "401": { description: Non authentifié. }
+        "403": { description: Permission de gestion absente. }
+        "404": { description: Relation absente ou utilisateur inconnu. }
+        "409": { description: Révision périmée. }
+        "503": { description: Authentication, Authorization, Audit ou Workflow Service indisponible ; aucune mutation. }
+
+  /approval-hierarchy/users/{managerUserId}/reports:
+    parameters:
+      - name: managerUserId
+        in: path
+        required: true
+        schema: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+    get:
+      tags: [approval-hierarchy]
+      summary: Liste les subordonnés directs d'un approbateur
+      description: >
+        Route publique implémentée selon ADR-0138. Exige
+        `approval-hierarchy:read` sur
+        `approval-hierarchy:reports:{managerUserId}` ou `approval-hierarchy:all`.
+        La pagination est bornée à 100 ; aucune donnée d'annuaire ou de rôle
+        n'est retournée.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PageSize"
+      responses:
+        "200":
+          description: Page de subordonnés directs
+          headers:
+            ETag:
+              schema: { type: string, example: '"hierarchy-43"' }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalHierarchyReports" }
+        "401": { description: Non authentifié. }
+        "403": { description: Permission de lecture absente. }
+        "404": { description: Manager inconnu ou inactif. }
+        "503": { description: Authentication, Authorization ou Workflow Service indisponible. }
+
   /sessions:
     get:
       tags: [sessions]
-      summary: Liste les demandes break-glass en attente que l'appelant peut décider (ADR-0012)
+      summary: Liste les demandes en attente que l'appelant peut décider (ADR-0012, ADR-0138), ou les revues break-glass dues (ADR-0193)
       description: >
-        **Un seul statut est servi : `status=pending_approval`.** Sans `status`,
-        ou avec un autre statut : `400` (servir « les siennes » et « toutes pour
-        un administrateur » exige un modèle de visibilité que le RBAC actuel ne
-        sait pas exprimer ; ce n'est pas encore fait).
+        **Deux listes sont servies : `status=pending_approval` et
+        `status=breakglass_review`.** Sans `status`, ou avec un autre : `400`.
 
-        La liste est celle de **ce que l'appelant pourrait approuver maintenant**
-        — pas de ce qui existe : demandes en attente et non périmées, dont il
-        n'est pas l'auteur, pour un compte que couvre sa politique
-        `breakglass-approve:account:{id}`, tant que le break-glass est activé et
-        que la durée demandée tient dans la limite d'aujourd'hui. Qui n'a
-        aucune autorité reçoit une liste **vide** en `200`, jamais `403` : la
-        réponse ne dit pas s'il existe des demandes. Les plus proches de leur
-        échéance viennent en premier.
+        `status=breakglass_review` (ADR-0193 §6) est la file d'un relecteur :
+        les break-glass accordés, terminés ou expirés, dont la revue est due,
+        qui ne sont ni sa demande ni son approbation, sur un compte dont il
+        détient `breakglass-review:account:{id}` (action `session:review`).
+        Fin la plus ancienne d'abord ; au plus 100 lues (`truncated`). Mêmes
+        règles que la liste des demandes : liste vide plutôt que `403` pour qui
+        n'a aucune autorité, `session.listed` écrit pour chaque session servie
+        avant la page, `503` sans page partielle. Ce n'est pas un statut de
+        session : c'est un filtre.
+
+        Ce qui suit décrit `status=pending_approval`.
+
+        La liste est celle de **ce que l'appelant peut décider maintenant** —
+        jamais une liste de toutes les demandes existantes. Pour une demande
+        ordinaire (compte `approvalRequired`), l'appelant doit être l'approbateur
+        N+1 figé à la création par Workflow Service, distinct du demandeur, et
+        détenir `session-approve:account:{id}`. Pour une demande break-glass,
+        les règles dédiées restent celles d'ADR-0011/0012 : politique
+        `breakglass-approve:account:{id}`, dérogation active et durée dans la
+        limite configurée. Une relation hiérarchique ne confère jamais à elle
+        seule un droit d'approbation.
+
+        Qui n'a aucune autorité reçoit une liste **vide** en `200`, jamais `403` :
+        la réponse ne révèle pas si d'autres demandes existent. Les plus proches
+        de leur échéance viennent en premier. Le Workflow Service résout les
+        approbateurs à la création ; une modification ultérieure de hiérarchie
+        ne réaffecte pas les demandes en attente.
 
         Le Broker lit au plus 100 demandes en attente ; s'il y en avait
         davantage, la réponse porte `truncated: true`. La pagination porte sur
-        la liste déjà filtrée.
+        la liste déjà filtrée. Il fusionne les demandes ordinaires affectées
+        par Workflow avec les demandes break-glass conservées dans son magasin.
+        Si une outbox de dispatch reste en attente, ou si une erreur Workflow,
+        Authorization ou Audit empêche de constituer la page complète, la
+        réponse est 503 et aucune page partielle n'est servie.
 
         L'identité de l'appelant et ses rôles viennent du jeton vérifié par le
         Gateway ; rien de ce que le client écrit à ce sujet n'est relayé.
 
         **Chaque demande de la page servie est un événement d'audit**
         `session.listed` (succès, ressource `session`, l'identifiant de la
-        demande, auteur = l'utilisateur authentifié), écrit **avant** que la
-        page soit servie ; si l'un d'eux ne s'écrit pas, la page n'est pas
+        demande, auteur = l'utilisateur authentifié), écrit par le Broker
+        **avant** que la page soit servie ; si l'un d'eux ne s'écrit pas, la page n'est pas
         servie (503) — ADR-0023. Pas de budget : chaque liste servie écrit à
         nouveau. Une page vide n'écrit rien et ne dépend pas de l'audit.
       parameters:
@@ -467,10 +1171,10 @@ paths:
         - name: status
           in: query
           required: true
-          schema: { type: string, enum: [pending_approval] }
+          schema: { type: string, enum: [pending_approval, breakglass_review] }
       responses:
         "200":
-          description: Page de demandes en attente (éventuellement vide)
+          description: Page de demandes en attente, ou de revues dues (éventuellement vide)
           content:
             application/json:
               schema:
@@ -488,7 +1192,7 @@ paths:
                           Présent, et vrai, seulement si la lecture a été coupée
                           à 100 demandes en attente : il y en avait d'autres.
         "400":
-          description: "`status` absent, ou autre que `pending_approval`."
+          description: "`status` absent, ou autre que `pending_approval` et `breakglass_review`."
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -513,12 +1217,20 @@ paths:
       description: >
         Par défaut, l'octroi d'une session ordinaire est immédiat après
         vérification RBAC. Si le compte exige une approbation (ADR-0067), le
-        demandeur fournit `ticket` : la demande attend une autre personne,
-        titulaire d'une politique sur `session-approve:account:{id}`. Le ticket
+        demandeur fournit `ticket` : la demande attend son supérieur direct
+        N+1, résolu et figé par Workflow Service (ADR-0138). Ce supérieur doit
+        également détenir une politique sur `session-approve:account:{id}` ;
+        aucun supérieur valide ou autorisé signifie un refus fermé avant toute
+        ouverture de session. La session est d'abord persistée en attente avec
+        une outbox durable ; tant que Workflow n'a pas confirmé l'affectation,
+        elle n'est ni visible dans la file d'approbation ni connectable. Un refus
+        permanent de résolution la fait passer à `denied` (sans fallback). Le ticket
         suit `APPROVAL_TICKET_PATTERN` et reste une référence, jamais un secret.
         Il figure dans les événements d'audit de demande et de décision,
         protégés par le hash v4 (ADR-0068). Une demande `breakGlass` garde ses
-        propres règles d'approbation (ADR-0011).
+        propres règles d'approbation (ADR-0011), y compris si le compte porte
+        aussi `approvalRequired` : le droit `breakglass-approve` reste distinct
+        et la hiérarchie N+1 n'est pas utilisée pour le break-glass.
 
         Avec `breakGlass: true`, la session peut s'exécuter alors que le
         Command Recorder est indisponible (ADR-0009) — une dérogation à
@@ -590,7 +1302,9 @@ paths:
           description: >
             Session créée (`active`) — ou demande enregistrée au statut
             `pending_approval` si le compte ou la politique break-glass demande
-            une approbation.
+            une approbation. Pour une approbation ordinaire, le dispatch vers
+            Workflow est durable et asynchrone ; aucune connexion ni décision
+            n'est possible tant que l'approbateur n'a pas été résolu.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Session" }
@@ -616,7 +1330,10 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Le compte privilégié n'a pas de clé d'hôte épinglée (ADR-0039) — aucune session ne pourrait s'y ouvrir ; la demande est refusée et auditée (ADR-0043).
+          description: >
+            Le compte privilégié n'a pas de clé d'hôte épinglée (ADR-0039) ;
+            aucune session ne pourrait s'y ouvrir. La demande est refusée et
+            auditée (ADR-0043).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -628,9 +1345,11 @@ paths:
             réponse porte `Retry-After` (secondes, arrondies au-dessus, au
             moins 1) ; la demande n'a pas atteint le Broker et n'est ni
             enregistrée ni auditée ; réessayer après le délai.
-            (2) **Plafond** : demande `breakGlass` refusée parce que son
-            demandeur a déjà le nombre maximal de demandes en attente d'une
-            décision (`BREAKGLASS_MAX_PENDING_PER_REQUESTER`, ADR-0013). Le
+            (2) **Plafond** : demande soumise à approbation (compte
+            `approvalRequired` ou `breakGlass`) refusée parce que son demandeur
+            a déjà le nombre maximal de demandes en attente d'une décision
+            (`BREAKGLASS_MAX_PENDING_PER_REQUESTER`, ADR-0013/0067), commun aux
+            deux catégories. Le
             corps dit le plafond, il n'y a pas de `Retry-After` ; la demande
             est enregistrée comme refusée et auditée. Réessayer n'a de sens
             qu'une fois une demande décidée ou échue.
@@ -645,8 +1364,9 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "503":
           description: >
-            Une dépendance ne répond pas — par exemple, les demandes en
-            attente du demandeur n'ont pas pu être comptées : la demande n'est
+            Une dépendance ne répond pas — notamment Workflow Service,
+            Authentication, Authorization, Audit ou PostgreSQL ; la demande
+            en attente n'a pas pu être résolue : elle n'est
             pas acceptée (jamais acceptée « au cas où »). Le corps ne dit pas
             la cause ; elle est dans le journal du Broker.
           content:
@@ -868,6 +1588,198 @@ paths:
             terminé, la session reste active et l'appel peut être renouvelé.
             La cause reste dans le journal du Broker.
 
+  /sessions/{sessionId}/secret-injection-step-up:
+    parameters:
+      - $ref: "#/components/parameters/SessionId"
+    post:
+      tags: [sessions]
+      summary: Démarre une confirmation MFA pour injecter le secret Vault de la session
+      description: >
+        Le corps doit être vide. La Gateway dérive l'acteur et ses rôles du bearer token vérifié ;
+        le Broker dérive le compte et le protocole de la session persistée. Le challenge est lié
+        à l'acteur, à la session, au compte, au protocole SSH, VNC ou RDP enregistré et à
+        l'action `secret:inject`.
+        Il expire après 120 secondes, accepte au plus cinq essais et ne peut être consommé qu'une fois.
+        Les facteurs proposés sont ceux réellement enrôlés ; les rôles stricts exigent WebAuthn.
+        Cette route n'accepte ni compte arbitraire, ni action arbitraire, ni credential cible.
+        Elle partage le seau de débit des actions de session (ADR-0016). Toutes les réponses
+        portent `Cache-Control: no-store`.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Challenge MFA et facteurs disponibles ; aucun grant ni scope Vault n'est exposé.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SecretActionStepUpChallenge" }
+        "400":
+          description: Le corps doit être vide.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401":
+          description: Bearer token absent ou invalide.
+        "403":
+          description: L'appelant n'est pas le demandeur, ou aucun facteur MFA admissible n'est enrôlé.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: Session inconnue.
+        "409":
+          description: Session inactive, expirée ou protocole non pris en charge.
+        "429":
+          description: Seau des actions de session épuisé ; le Broker n'a pas été appelé.
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+        "503":
+          description: MFA, Authorization, audit ou stockage indisponible ; aucun challenge utilisable n'est rendu.
+
+  /sessions/{sessionId}/secret-injection:
+    parameters:
+      - $ref: "#/components/parameters/SessionId"
+    post:
+      tags: [sessions]
+      summary: Confirme le MFA et injecte le secret Vault dans la session privilégiée active
+      description: >
+        La requête transporte exclusivement une preuve MFA (TOTP ou assertion WebAuthn), jamais
+        un secret cible, un identifiant de compte, un grant MFA ou un scope Vault. La Gateway
+        rejette les champs inconnus et reconstruit l'identité depuis le bearer token vérifié.
+        Le Broker revalide le propriétaire, l'état de la session et Authorization, consomme le
+        grant en interne, puis transmet au proxy uniquement un scope Vault à usage unique.
+        Le proxy récupère le credential directement auprès du Vault. L'injection échoue fermée
+        si la session ou son instance proxy est indisponible. Le parcours prend en charge SSH, VNC et
+        RDP dès lors que le relay de la session est actif. Toutes les réponses portent
+        `Cache-Control: no-store`. Le proxy saisit le texte directement dans la session ; le navigateur
+        ne reçoit jamais le credential et aucun presse-papiers n'est utilisé.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SecretInjectionProof" }
+      responses:
+        "204":
+          description: Le proxy a confirmé l'injection ; aucune donnée sensible n'est retournée.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+        "200":
+          description: L'injection a pu être exécutée, mais l'audit terminal n'a pas été acquitté. Ne pas rejouer le secret ; vérifier la cible et rapprocher l'identifiant d'opération dans les enregistrements/audits.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, injection_id, message]
+                properties:
+                  status: { type: string, const: outcome_unknown }
+                  injection_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+                  message: { type: string }
+        "400":
+          description: Preuve MFA invalide ou champ non autorisé.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401":
+          description: Bearer token absent ou invalide.
+        "403":
+          description: Propriétaire, MFA (preuve invalide, challenge expiré/rejoué) ou autorisation refusé.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: Session inconnue.
+        "409":
+          description: Session inactive ou protocole non pris en charge.
+        "429":
+          description: Seau des actions de session épuisé ; le Broker n'a pas été appelé.
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+        "503":
+          description: Dépendance MFA, Vault, Audit, Recorder ou proxy indisponible ; l'injection n'est pas confirmée.
+
+  /sessions/{sessionId}/secret-paste-step-up:
+    parameters:
+      - $ref: "#/components/parameters/SessionId"
+    post:
+      tags: [sessions]
+      summary: Démarre une confirmation MFA pour saisir un mot de passe de l'opérateur (ADR-0133)
+      description: >
+        Le même parcours que `secret-injection-step-up`, pour l'action `secret:paste` sur le compte de
+        la session : corps vide, acteur et rôles tirés du bearer token, compte et protocole tirés de la
+        session persistée. Réservé aux sessions VNC et RDP : le mot de passe passera chiffré pour le
+        proxy par le flux d'écran (`409` pour SSH, qui n'en a pas). Même seau de débit que les autres
+        actions de session ; `Cache-Control: no-store`.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Challenge MFA et facteurs disponibles.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SecretActionStepUpChallenge" }
+        "400": { description: Le corps doit être vide. }
+        "401": { description: Bearer token absent ou invalide. }
+        "403": { description: L'appelant n'est pas le demandeur, n'a pas le droit `secret:paste` sur le compte, ou n'a aucun facteur admissible. }
+        "404": { description: Session inconnue. }
+        "409": { description: Session inactive ou expirée. }
+        "429": { description: Seau des actions de session épuisé ; le Broker n'a pas été appelé. }
+        "503": { description: MFA, Authorization, audit ou stockage indisponible. }
+
+  /sessions/{sessionId}/secret-paste:
+    parameters:
+      - $ref: "#/components/parameters/SessionId"
+    post:
+      tags: [sessions]
+      summary: Confirme le MFA et rend un jeton de saisie à usage unique (ADR-0133)
+      description: >
+        Le corps ne porte que la preuve du facteur (comme `secret-injection`), **jamais le mot de
+        passe** : un champ de plus est refusé. Le Broker revalide le propriétaire, la session et
+        Authorization après le facteur, consomme le grant, tire un jeton de 32 octets, le remet par mTLS
+        au proxy écran qui relaie la session (60 s, un usage), écrit `session.secret_paste_authorized`,
+        puis le rend ici. Le navigateur chiffre ensuite le mot de passe pour le proxy (ECDH P-256 avec
+        la clé du `HELLO`, HKDF-SHA-256, AES-256-GCM lié à la session, au jeton et au protocole) et
+        l'envoie par le flux d'écran (`InputPaste`) : la Gateway ne relaie que le chiffré. Le proxy
+        n'enregistre que la taille et l'empreinte salée. Limite dite par ADR-0133 : une Gateway
+        compromise sert l'Admin UI et peut lire le mot de passe avant son chiffrement.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SecretInjectionProof" }
+      responses:
+        "200":
+          description: Le jeton de saisie, à usage unique, et sa durée.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pasteToken, expiresInSeconds]
+                properties:
+                  pasteToken: { type: string, pattern: '^[0-9a-f]{64}$' }
+                  expiresInSeconds: { type: integer, minimum: 1, maximum: 60 }
+        "400": { description: Preuve MFA invalide ou champ non autorisé (dont un texte). }
+        "401": { description: Bearer token absent ou invalide. }
+        "403": { description: Propriétaire, MFA (preuve invalide, challenge expiré ou rejoué) ou autorisation refusé. }
+        "404": { description: Session inconnue. }
+        "409": { description: Session inactive, ou protocole sans flux d'écran (SSH). }
+        "429": { description: Seau des actions de session épuisé ; le Broker n'a pas été appelé. }
+        "503": { description: MFA, audit ou proxy indisponible, ou proxy qui refuse le jeton (session écran pas ouverte) ; aucun jeton n'est rendu. }
+
   /sessions/{sessionId}/connect:
     parameters:
       - $ref: "#/components/parameters/SessionId"
@@ -875,10 +1787,16 @@ paths:
       tags: [sessions]
       summary: Prépare une connexion SSH, VNC ou RDP
       description: >
-        Ne retourne jamais de secret cible. SSH renvoie une adresse de proxy et un ticket à usage unique.
-        VNC et RDP renvoient un chemin d'attachement WebSocket ; le ticket reste côté Gateway dans un cookie
-        HttpOnly, SameSite=Strict et à usage unique, et n'est jamais exposé au navigateur (ADR-0071, ADR-0088).
-        RDP n'est ouvert que si l'installation a mis `RDP_ENABLED=true` au Broker et au proxy écran
+        Ne retourne jamais de secret cible. SSH natif renvoie une adresse de proxy et un ticket à usage unique.
+        Le navigateur SSH demande `transport: web_terminal` : la Gateway conserve le ticket proxy et renvoie
+        seulement un chemin d'attachement. Chaque volet SSH effectue son propre POST /connect. VNC et RDP
+        renvoient également un chemin d'attachement. Pour ces trois protocoles, la Gateway pose un cookie
+        Pour SSH navigateur, la Gateway pose ob_session_attach, cookie HttpOnly, Secure, SameSite=Strict,
+        stable pour l'utilisateur/session et limité à `/sessions/{sessionId}`. Le cookie ne suffit pas à
+        ouvrir un flux : chaque volet SSH exige un ticket distinct obtenu par POST
+        /sessions/{sessionId}/attach-ticket (ADR-0201). Le flux écran RDP/VNC conserve son mécanisme
+        ob_screen_attach existant ; sa migration vers le contrat commun est distincte.
+        RDP est ouvert par défaut (depuis le 13 novembre 2026) ; une installation qui met `RDP_ENABLED=false` au Broker ou au proxy écran le ferme
         (ADR-0088) : sinon `409`, avant qu'aucun scope Vault ne soit émis.
 
         Une session dont l'enregistrement n'est pas possible n'est pas
@@ -902,6 +1820,24 @@ paths:
         soit appelé : une action refusée ici n'atteint ni le Broker, ni le
         Vault, ni le proxy, et n'écrit aucun événement d'audit. Une méthode
         non permise ne coûte rien. La limite est par processus du Gateway.
+
+        **Choix d'écran (ADR-0132).** Le corps est facultatif. Pour une session
+        RDP, `screen` choisit le canal et la profondeur de couleur dans les
+        limites du profil d'écran du compte (`screenProfile`) ; un champ absent
+        prend le défaut du compte (sans profil : `graphics` et `32`). Le Broker
+        résout le choix, l'écrit dans l'événement `session.connect`
+        (`screen_channel`, `color_depth`) et le transmet au proxy. Une valeur
+        inconnue, un corps qui n'est pas du JSON ou un choix pour une session
+        qui n'est pas RDP donne `400`. Un choix hors du profil donne `403`. Dans
+        les deux cas, rien n'est émis au Vault et rien n'est ouvert. Un proxy
+        sans pipeline graphique (`SCREEN_RDPGFX=false`) ouvre `graphics` en
+        `bitmap` et le journalise. Les autres champs sont ignorés (l'appelant est
+        celui du jeton).
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ConnectRequest" }
       responses:
         "200":
           description: Ticket de connexion
@@ -911,15 +1847,28 @@ paths:
                 oneOf:
                   - { $ref: "#/components/schemas/ConnectionTicket" }
                   - { $ref: "#/components/schemas/ScreenAttach" }
+                  - { $ref: "#/components/schemas/TerminalAttach" }
+                  - { $ref: "#/components/schemas/SFTPAttach" }
           headers:
             Set-Cookie:
               description: >
-                Pour VNC et RDP uniquement : ob_screen_attach, HttpOnly, SameSite=Strict, limité au chemin
-                /sessions/{sessionId}/screen et valable au plus 30 secondes. Le ticket proxy n'est
-                pas présent dans le corps de la réponse.
+                Pour SSH navigateur : ob_session_attach, HttpOnly, Secure, SameSite=Strict, limité au chemin
+                /sessions/{sessionId}, stable pour l'utilisateur/session et partagé entre volets. Le flux
+                écran RDP/VNC conserve actuellement ob_screen_attach. Aucun cookie ne remplace le Bearer
+                token REST ni le ticket de rattachement à usage unique ; aucun ticket proxy n'est présent
+                dans la réponse SSH navigateur.
               schema: { type: string }
+        "400":
+          description: >
+            Corps illisible, transport inconnu, `web_terminal` ou `web_sftp` utilisé pour un protocole autre que SSH,
+            ou choix d'écran inconnu / utilisé pour une session qui n'est pas RDP (ADR-0132, ADR-0201).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "403":
-          description: L'appelant n'est pas le demandeur de la session.
+          description: >
+            L'appelant n'est pas le demandeur de la session, ou le choix d'écran
+            sort du profil du compte (ADR-0132).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -970,11 +1919,15 @@ paths:
         l'approbateur et ses rôles sont ceux du jeton vérifié par la Gateway —
         tout ce que le client écrirait dans un corps est écarté.
 
+        Pour une demande ordinaire avec `approvalRequired`, l'acteur doit être
+        exactement l'approbateur N+1 figé dans Workflow Service à la création,
+        distinct du demandeur, et détenir une politique
+        `session-approve:account:{targetAccountId}`. Une modification de la
+        hiérarchie n'affecte pas cette demande en attente.
+
         Pour une demande break-glass, l'approbateur détient une politique
         `breakglass-approve:account:{targetAccountId}` ; le break-glass doit
-        toujours être activé et la durée rester dans sa limite. Pour une
-        demande ordinaire d'un compte soumis à approbation (ADR-0067), il
-        détient `session-approve:account:{targetAccountId}`. Dans les deux
+        toujours être activé et la durée rester dans sa limite. Dans les deux
         cas, une autre personne doit décider (comparaison d'identifiants),
         la demande doit être en attente et non périmée, et l'événement de
         décision est audité avant d'agir. L'audit inclut le ticket de la
@@ -1000,7 +1953,8 @@ paths:
           description: >
             Refusé : décision de sa propre demande, politique d'approbation
             absente, dérogation désactivée ou durée hors limite. Le refus est
-            audité (`session.breakglass_approved` ou `session.approval_approved`, échec).
+            audité (`session.breakglass_approved`, `session.approval_approved` ou
+            `workflow.approval_decision_denied`, échec selon le type de demande).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1017,8 +1971,8 @@ paths:
           description: Session inconnue.
         "409":
           description: >
-            Pas une demande en attente : déjà décidée, périmée, ou pas une
-            demande soumise à approbation.
+            Pas une demande en attente : déjà décidée, périmée, pas une demande
+            soumise à approbation, ou affectation Workflow pas encore provisionnée.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1035,13 +1989,14 @@ paths:
       tags: [sessions]
       summary: Rejette une demande en attente
       description: >
-        La demande passe à `denied` et ne pourra jamais être connectée. Même
-        autorité que l'approbation (politique sur
-        `breakglass-approve:account:{targetAccountId}`) : un tiers sans
-        autorité ne peut pas tuer une demande d'urgence de quelqu'un d'autre.
-        Pour une demande ordinaire, l'autorité est
-        `session-approve:account:{targetAccountId}` (ADR-0067) ; le demandeur
-        ne peut pas non plus rejeter sa propre demande. La décision est auditée
+        La demande passe à `denied` et ne pourra jamais être connectée. Le
+        demandeur ne peut jamais rejeter sa propre demande. Pour une demande
+        ordinaire, l'acteur doit être l'approbateur N+1 figé dans Workflow
+        Service à la création et détenir
+        `session-approve:account:{targetAccountId}` (ADR-0138). Pour une demande
+        break-glass, il détient `breakglass-approve:account:{targetAccountId}` ;
+        un tiers sans cette autorité ne peut pas rejeter une demande d'urgence.
+        La décision est auditée
         (`session.breakglass_rejected` ou `session.approval_rejected`) et
         l'événement d'approbation ordinaire inclut le ticket protégé par hash v4.
         Mêmes réponses que `approve`.
@@ -1075,6 +2030,166 @@ paths:
         "409": { description: Pas une demande en attente. }
         "503": { description: Une dépendance ne répond pas ; la décision n'a pas été prise. }
 
+  /sessions/{sessionId}/review:
+    parameters:
+      - $ref: "#/components/parameters/SessionId"
+    post:
+      tags: [sessions]
+      summary: Revue d'un break-glass terminé, par une troisième personne (ADR-0193)
+      description: >
+        Tout break-glass accordé (approuvé, ou créé sous
+        `BREAKGLASS_APPROVAL=disabled`) doit une revue, écrite avec l'octroi
+        sous le MAC de la ligne (ADR-0116). La revue se fait **une fois la
+        session terminée ou expirée**, par un utilisateur qui n'est **ni le
+        demandeur ni l'approbateur** (comparaison d'identifiants) et qui détient
+        `breakglass-review:account:{targetAccountId}` (action `session:review`).
+        Cette politique doit nommer son préfixe : un `allow` sur `*` ou
+        `breakglass*` ne l'accorde pas (ADR-0191, étendu par ADR-0193).
+
+        Le corps ne porte que la conclusion : `outcome` (`justified` ou
+        `unjustified`) et `note` (1 à 256 octets UTF-8, sans caractère de
+        contrôle). Tout autre champ, une identité ou des rôles en particulier,
+        est refusé (`400`) : le relecteur et ses rôles sont ceux du jeton vérifié.
+        `session.breakglass_reviewed` (`outcome`, `note`) est écrit **avant** que
+        la revue soit enregistrée ; si l'audit ne répond pas, la dette reste.
+        Un refus qui dit quelque chose de l'appelant est le même événement, en
+        échec, sous son nom. Coûte un jeton du seau d'actions de l'utilisateur,
+        comme `approve` (ADR-0016).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [outcome, note]
+              properties:
+                outcome: { type: string, enum: [justified, unjustified] }
+                note: { type: string, minLength: 1, maxLength: 256 }
+      responses:
+        "200":
+          description: Revue enregistrée.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "400":
+          description: Corps invalide, champ inconnu, conclusion ou note hors règle.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "403":
+          description: >
+            Le demandeur, l'approbateur, ou un appelant sans politique de revue.
+            Audité (`session.breakglass_reviewed`, échec).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: Session inconnue.
+        "409":
+          description: >
+            Pas un break-glass accordé, revue déjà faite (une seule, par
+            comparaison-échange), ou session encore active.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429":
+          description: Débit d'actions de l'utilisateur (ADR-0016).
+        "503":
+          description: >
+            Authorization Service, audit ou base ne répond pas ; la revue n'est
+            pas enregistrée. Corps générique, cause dans le journal du Broker.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /sessions/{sessionId}/attach-ticket:
+    parameters:
+      - $ref: "#/components/parameters/SessionId"
+    post:
+      tags: [sessions]
+      summary: Émet un ticket WebSocket à usage unique
+      description: >
+        Pour le terminal SSH web (ADR-0201). Requiert le Bearer token de l'utilisateur authentifié et le
+        cookie ob_session_attach posé par POST /sessions/{sessionId}/connect. Le flux écran RDP/VNC conserve
+        son rattachement historique ob_screen_attach et n'utilise pas encore cette route.
+        La Gateway vérifie que l'appelant Bearer correspond au propriétaire lié au cookie et que
+        l'attachId désigne une connexion SSH précédemment ouverte par ce même utilisateur et cette session.
+        Le ticket proxy sous-jacent reste soumis aux contrôles de révocation et d'admission du SSH Proxy au
+        moment du dial. Le ticket de rattachement est lié à l'utilisateur, la session, le protocole, le canal et à l'attachId ; il
+        expire au plus tard 30 secondes après émission et sa consommation est atomique. Un ticket ne peut
+        ouvrir qu'un seul WebSocket. Le cookie seul ne donne jamais accès au proxy. Aucun ticket ou cookie
+        n'est écrit dans les journaux ou les traces.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebSocketAttachTicketRequest" }
+      responses:
+        "200":
+          description: Ticket de rattachement créé
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebSocketAttachTicket" }
+        "400": { description: Corps JSON invalide ou attachId mal formé. }
+        "401": { description: Bearer token absent/invalide ou cookie absent. }
+        "409": { description: Cookie expiré, session ou attachId non associé à une connexion SSH valide, ou connexion déjà convertie en ticket. }
+        "429": { description: Limite de création de tickets atteinte. }
+        "503": { description: Gateway, Session Broker ou dépendance de sécurité indisponible. }
+
+  /sessions/{sessionId}/sftp/attach-ticket:
+    parameters:
+      - $ref: "#/components/parameters/SessionId"
+    post:
+      tags: [sessions]
+      summary: Émet un ticket à usage unique pour le canal SFTP navigateur
+      description: >
+        Réservé au canal SFTP navigateur (ADR-0202), désactivé par défaut et soumis aux opt-ins
+        de déploiement et du compte cible. Requiert le Bearer token vérifié et le cookie HttpOnly
+        ob_session_attach. Le ticket est lié à l'utilisateur, à la session, au canal sftp et à
+        l'attachId ; il est à usage unique, expire au plus tard 30 secondes après émission et
+        n'est jamais placé dans une URL, un journal ou une trace.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebSocketAttachTicketRequest" }
+      responses:
+        "200":
+          description: Ticket SFTP à usage unique créé
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebSocketAttachTicket" }
+        "400": { description: Corps JSON invalide ou attachId mal formé. }
+        "401": { description: Bearer token absent/invalide ou cookie absent. }
+        "409": { description: Cookie expiré, session ou attachId non associé au canal SFTP. }
+        "429": { description: Limite de création de tickets atteinte. }
+        "503": { description: Fonction désactivée ou dépendance de sécurité indisponible. }
+
+  /sessions/{sessionId}/sftp:
+    parameters:
+      - $ref: "#/components/parameters/SessionId"
+    get:
+      tags: [sessions]
+      summary: Relais WebSocket du canal SFTP navigateur
+      description: >
+        Canal WebSocket même origine avec le sous-protocole openbastion.sftp.v1. Requiert le cookie
+        HttpOnly ob_session_attach puis, après Upgrade, un premier message texte JSON contenant le
+        ticket à usage unique obtenu par POST /sessions/{sessionId}/sftp/attach-ticket. La Gateway
+        consomme le ticket avant tout dial du seul endpoint privé du SSH Proxy, sous mTLS. Après
+        l'acquittement attached, seules des trames binaires SFTP bornées sont relayées sans
+        interprétation par la Gateway. Aucun accès direct à la cible, contenu de fichier dans la
+        page, bearer token ou secret dans l'URL. Désactivé par défaut.
+      responses:
+        "101": { description: Connexion WebSocket établie ; contrôle initial JSON puis trames SFTP binaires uniquement. }
+        "401": { description: Cookie d'attachement absent ou invalide. }
+        "403": { description: Origine WebSocket refusée. }
+        "503": { description: Fonction désactivée ou SSH Proxy indisponible. }
+
   /sessions/{sessionId}/screen:
     parameters:
       - $ref: "#/components/parameters/SessionId"
@@ -1082,17 +2197,65 @@ paths:
       tags: [sessions]
       summary: Relais WebSocket du flux écran VNC
       description: >
-        Upgrade WebSocket même origine, sous-protocole openbastion.screen.v1. Cette route utilise le
-        cookie HttpOnly à usage unique posé par POST /sessions/{sessionId}/connect et n'accepte pas
-        de bearer token ni de ticket dans l'URL. La Gateway consomme le cookie puis relaie le flux
-        binaire vers le proxy sous mTLS ; le proxy n'envoie une frame qu'après son acquittement
+        Upgrade WebSocket même origine, sous-protocole openbastion.screen.v1. Le handshake utilise le
+        cookie HttpOnly ob_session_attach posé par POST /sessions/{sessionId}/connect ; aucun bearer token
+        ni ticket n'est accepté dans l'URL. Après l'Upgrade, le premier message texte JSON doit contenir
+        le ticket à usage unique obtenu par POST /sessions/{sessionId}/attach-ticket. La Gateway le
+        consomme atomiquement avant de joindre le proxy sous mTLS ; le proxy n'envoie une frame qu'après son acquittement
         durable par Video Recorder (ADR-0071). Les frames sont limitées à 4 Mio et l'entrée à 16 octets.
+        Le bit 1 des drapeaux du HELLO dit que la session suit le redimensionnement (ADR-0095,
+        SCREEN_RESIZE, RDP) : le client peut alors envoyer une entrée de type 4 (InputResize), sa
+        largeur en X et sa hauteur en Y ; le proxy la ramène entre 640 × 480 et 2 560 × 1 600, largeur
+        paire, et n'en transmet qu'une par seconde. Une session qui ne redimensionne pas l'ignore.
+        Presse-papiers (ADR-0096, RDP, SCREEN_CLIPBOARD) : les bits 2 et 3 des drapeaux du HELLO
+        disent que la session prend un texte collé et envoie un texte copié. Le proxy envoie chaque
+        texte, dans un sens comme dans l'autre, en message CLIPBOARD (type 5 : un octet de sens, 1
+        vers la cible ou 2 depuis la cible, trois octets réservés, puis le texte en UTF-8 sans NUL,
+        de 32 763 unités UTF-16 au plus), à sa place dans la suite des frames, une fois audité et
+        acquitté par le Video Recorder. Le client colle par une entrée de type 5 (InputClipboard) : la
+        version, le type, deux octets réservés, la longueur du texte en octets sur 4 octets, puis le
+        texte, mêmes bornes ; c'est la seule entrée qui dépasse 16 octets (98 297 au plus). Une
+        entrée de type 5 que le HELLO n'a pas offerte termine la session (input_invalid). Un client
+        ne lit le presse-papiers du poste que sur une action de l'opérateur, lui montre le texte
+        avant l'envoi, et n'écrit dans le presse-papiers du poste que sur sa demande.
       security: []
       responses:
-        "101": { description: Connexion WebSocket établie ; le flux transporte HELLO, FRAME et END binaires }
-        "401": { description: Cookie d'attachement absent, expiré ou déjà consommé }
+        "101": { description: Connexion WebSocket établie après validation du premier message d'attachement ; le flux transporte HELLO, FRAME, FRAME_DELTA, CLIPBOARD et END binaires }
+        "401": { description: Cookie d'attachement absent ou invalide }
         "403": { description: Origine WebSocket refusée }
         "503": { description: Le proxy graphique est indisponible }
+
+  /sessions/{sessionId}/terminal:
+    parameters:
+      - $ref: "#/components/parameters/SessionId"
+    get:
+      tags: [sessions]
+      summary: Relais WebSocket du terminal SSH
+      description: >
+        Route désactivée par défaut ; elle n'est installée que si WEB_SSH_TERMINAL_ENABLED=true.
+        Upgrade WebSocket même origine avec le sous-protocole openbastion.terminal.v1. Le handshake
+        utilise le cookie HttpOnly ob_session_attach, stable pour l'utilisateur et la session et limité
+        au chemin /sessions/{sessionId}. Le cookie seul n'autorise aucun rattachement. Après l'Upgrade,
+        le premier message texte JSON client doit être {"type":"attach","ticket":"…"}, avec le ticket
+        à usage unique obtenu par POST /sessions/{sessionId}/attach-ticket. La Gateway valide le ticket
+        avant tout dial du SSH Proxy et répond
+        par le message `TerminalAttachAck` (texte JSON) ;
+        le portail vérifie cet acquittement avant de charger l'addon xterm d'attachement. Après cet
+        acquittement, les sorties PTY sont exclusivement des trames binaires ; les entrées clavier sont
+        exclusivement des trames binaires UTF-8. Les seules trames texte client autorisées sont les
+        contrôles texte JSON conformes à `TerminalResize`, bornés à 20–300 colonnes et
+        5–100 lignes, au plus une fois par seconde. Toute autre trame texte ferme le rattachement.
+        Quatre rattachements SSH simultanés au plus par session, un par volet. Aucun bearer token,
+        ticket proxy, secret cible ou ticket de rattachement n'est accepté dans l'URL, un sous-protocole
+        ou un en-tête. Le flux est relayé par la Gateway au SSH Proxy sous mTLS ; le SSH Proxy reste le
+        seul composant qui joint la cible, injecte le credential et écrit les commandes dans le Command
+        Recorder. Les limites binaires exactes de taille et de débit sont définies par la configuration
+        du relais et doivent être publiées avant son activation.
+      responses:
+        "101": { description: Connexion WebSocket établie après validation du ticket et acquittement `attached` ; sorties PTY binaires et contrôles resize JSON bornés }
+        "401": { description: Cookie d'attachement absent ou invalide }
+        "403": { description: Origine WebSocket refusée avant l'Upgrade }
+        "503": { description: Fonction désactivée ou SSH Proxy indisponible ; après Upgrade, un ticket invalide ou une limite atteinte ferme le WebSocket avec le code de politique }
 
   /sessions/{sessionId}/recording:
     parameters:
@@ -1160,14 +2323,19 @@ paths:
         in: path
         required: true
         schema: { type: integer, format: int64, minimum: 1 }
-        description: Première séquence du segment à relire.
+        description: Première séquence à relire ; la réponse sert la suite de segments qui en part.
     get:
       tags: [sessions]
       summary: Récupère un segment vidéo enregistré d'une session
       description: >
         Le Video Recorder vérifie l'action `recording:session:read` pour
         `recording:session:{sessionId}`, puis écrit `recording.read` à l'Audit
-        Service avant de déchiffrer et de servir le segment (ADR-0070). La
+        Service avant de déchiffrer et de servir (ADR-0070). Une lecture sert,
+        à partir de `firstSequence`, la suite de segments enregistrés sans trou,
+        jusqu'à 600 images ou 4 Mio de données d'images (ADR-0093) ;
+        `lastSequence` dit où elle s'arrête, et la lecture suivante part de
+        `lastSequence + 1`. Un seul événement `recording.read` couvre la plage,
+        et un segment qui ne se vérifie pas refuse toute la réponse. La
         Gateway transmet exclusivement l'utilisateur et les rôles du jeton
         vérifié ; les paramètres, le corps et les en-têtes du client ne peuvent
         pas choisir cette identité. Les images sont renvoyées en base64 dans
@@ -1211,6 +2379,535 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /sessions/{sessionId}/recording/video/events:
+    parameters:
+      - $ref: "#/components/parameters/SessionId"
+    get:
+      tags: [sessions]
+      summary: Liste les marqueurs de la timeline vidéo d'une session
+      description: >
+        Renvoie les événements latéraux du Video Recorder, sans image ni
+        contenu de secret. Le premier événement pris en charge est
+        `secret_injection_started` provenant du Vault. Les événements sont
+        ordonnés par `occurred_at`, puis `event_id` ; `cursor` est opaque et
+        lié à la session. Chaque page, y compris une page vide, exige
+        `recording:session:read` sur `recording:session:{sessionId}` et un
+        événement `recording.read` écrit avant la lecture. La Gateway injecte
+        exclusivement l'utilisateur et les rôles du jeton vérifié. Limite
+        par défaut 50, maximum 100. Réponse `Cache-Control: no-store`.
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string, maxLength: 1024 }
+          description: Curseur opaque renvoyé par la page précédente.
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        "200":
+          description: Page d'événements latéraux triée de manière stable.
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events]
+                properties:
+                  events:
+                    type: array
+                    maxItems: 100
+                    items:
+                      type: object
+                      required: [eventId, sessionId, eventType, protocol, source, accountId, occurredAt]
+                      properties:
+                        eventId: { type: string, maxLength: 128 }
+                        sessionId: { type: string }
+                        eventType: { type: string, enum: [secret_injection_started, secret_paste_started], description: "secret_paste_started : un mot de passe de l'opérateur (ADR-0133)." }
+                        protocol: { type: string, enum: [vnc, rdp] }
+                        source: { type: string, enum: [vault, operator] }
+                        accountId: { type: string, maxLength: 256 }
+                        occurredAt: { type: string, format: date-time }
+                        pasteBytes: { type: integer, minimum: 1, maximum: 512, description: "Source operator seulement : la taille du mot de passe, jamais son texte." }
+                        pasteSalt: { type: string, pattern: "^[0-9a-f]{32}$", description: "Source operator seulement : le sel de l'empreinte." }
+                        pasteSha256: { type: string, pattern: "^[0-9a-f]{64}$", description: "Source operator seulement : SHA-256(sel || texte), ADR-0133 §4." }
+                  nextCursor: { type: string, maxLength: 1024 }
+        "400":
+          description: Session, curseur ou limite invalide.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "403":
+          description: Refus RBAC du Video Recorder.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: Enregistrement vidéo inconnu pour cette session.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: Authorization, audit ou Video Recorder indisponible ; aucune page n'est servie.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /session-alerts:
+    get:
+      tags: [audit]
+      operationId: listSessionAlerts
+      summary: Liste paginée des alertes de session
+      description: >-
+        Route publique exclusivement servie par la Gateway. Requiert la permission
+        dédiée `session-alerts:read` sur `session-alerts:all`. Elle ne confère pas
+        `session.read` sur les sessions associées. Les filtres et le curseur sont
+        bornés ; la réponse ne contient aucun événement source brut ni secret (ADR-0117/0122).
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: status
+          schema: { type: string, enum: [unacknowledged, acknowledged] }
+        - in: query
+          name: severity
+          schema: { type: string, enum: [info, low, medium, high, critical] }
+        - in: query
+          name: session_id
+          schema: { type: string, maxLength: 256 }
+        - in: query
+          name: since
+          schema: { type: string, format: date-time }
+        - in: query
+          name: until
+          schema: { type: string, format: date-time }
+        - in: query
+          name: cursor
+          schema: { type: string, maxLength: 256 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        '200':
+          description: Page triée par date de détection décroissante et identifiant décroissant
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [alerts, has_more]
+                properties:
+                  alerts:
+                    type: array
+                    items: { $ref: '#/components/schemas/SessionAlert' }
+                  next_cursor: { type: string, maxLength: 256 }
+                  has_more: { type: boolean }
+        '400': { description: Filtre, curseur ou combinaison invalide. }
+        '401': { description: Jeton absent, invalide ou expiré. }
+        '403': { description: Permission `session-alerts:read` absente. }
+        '503': { description: Authorization ou Audit Service indisponible ; refus fermé. }
+        '502': { description: Réponse interne invalide ou dépendance non conforme au contrat. }
+        '429': { description: Limite de requêtes de la Gateway atteinte. }
+  /session-alerts/summary:
+    get:
+      tags: [audit]
+      operationId: getSessionAlertsSummary
+      summary: Résumé des alertes non acquittées
+      description: Requiert `session-alerts:read` sur `session-alerts:all`. Les compteurs représentent un même instantané et ne comprennent que les occurrences de la file d'alertes (ADR-0117).
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Compteurs cohérents par sévérité
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionAlertSummary' }
+        '401': { description: Jeton absent, invalide ou expiré. }
+        '403': { description: Permission `session-alerts:read` absente. }
+        '503': { description: Authorization ou Audit Service indisponible ; refus fermé. }
+        '502': { description: Réponse interne invalide ou dépendance non conforme au contrat. }
+        '429': { description: Limite de requêtes de la Gateway atteinte. }
+  /session-alerts/{alertId}:
+    get:
+      tags: [audit]
+      operationId: getSessionAlert
+      summary: Détail d'une alerte de session
+      description: Requiert `session-alerts:read` sur la ressource exacte `session-alerts:{alertId}`. Ne confère pas le droit de lire la session associée.
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: alertId
+          required: true
+          schema: { type: string, pattern: '^alert_[0-9a-f]{32}$' }
+      responses:
+        '200':
+          description: Occurrence d'alerte
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionAlert' }
+        '400': { description: Identifiant invalide. }
+        '401': { description: Jeton absent, invalide ou expiré. }
+        '403': { description: Permission `session-alerts:read` absente sur cette occurrence. }
+        '404': { description: Alerte inconnue. }
+        '503': { description: Authorization ou Audit Service indisponible ; refus fermé. }
+        '502': { description: Réponse interne invalide ou dépendance non conforme au contrat. }
+        '429': { description: Limite de requêtes de la Gateway atteinte. }
+
+  /session-alerts/{alertId}/acknowledge:
+    post:
+      tags: [audit]
+      operationId: acknowledgeSessionAlert
+      summary: Acquitter une occurrence d’alerte
+      description: >-
+        Requiert `session-alerts:acknowledge` sur la ressource exacte
+        `session-alerts:{alertId}`. L’acteur est toujours tiré du jeton vérifié
+        par la Gateway. L’événement signé et la projection sont écrits dans une
+        seule transaction. Une répétition sur une alerte déjà acquittée est
+        idempotente ; une révision obsolète sur une alerte encore ouverte renvoie 409.
+        Cette permission ne confère ni `session-alerts:read` ni `session.read`.
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: alertId
+          required: true
+          schema: { type: string, pattern: '^alert_[0-9a-f]{32}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SessionAlertAcknowledgementRequest' }
+      responses:
+        '200':
+          description: État d’acquittement (identique lors d’un retry idempotent)
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionAlertAcknowledgement' }
+        '400': { description: Corps, révision ou identifiant invalide. }
+        '401': { description: Jeton absent, invalide ou expiré. }
+        '403': { description: Permission `session-alerts:acknowledge` absente. }
+        '404': { description: Alerte inconnue. }
+        '409': { description: Révision obsolète pour une alerte encore ouverte. }
+        '429': { description: Budget partagé des actions d’écriture de la Gateway atteint. }
+        '503': { description: Authorization, Audit Service, chaîne ou PostgreSQL indisponible ; aucun acquittement confirmé. }
+        '502': { description: Réponse interne invalide ou dépendance non conforme au contrat. }
+
+  /audit/secret-injections:
+    get:
+      summary: Rapprocher les injections de secrets depuis l’audit vérifié
+      description: >-
+        Lecture transverse protégée par Authorization. Requiert la permission explicite
+        audit:secret-injections:read sur audit:secret-injections:all. Les résultats ne
+        contiennent aucun secret. outcome_unknown et failed imposent une vérification
+        manuelle ; cette route ne permet jamais de relancer une injection.
+      operationId: listSecretInjectionReconciliation
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - in: query
+          name: before
+          schema: { type: string, pattern: '^[0-9a-f]{32}$' }
+      responses:
+        '200':
+          description: Projection read-only de la chaîne et des archives vérifiées
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outcomes, coverage, archived_history_excluded, scanned_events, archived_events, has_more]
+                properties:
+                  outcomes:
+                    type: array
+                    items:
+                      type: object
+                      required: [injection_id, session_id, account_id, protocol, status]
+                      properties:
+                        injection_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+                        session_id: { type: string }
+                        account_id: { type: string }
+                        protocol: { type: string, enum: [ssh, rdp, vnc] }
+                        emitter: { type: string }
+                        status: { type: string, enum: [completed, failed, outcome_unknown] }
+                        reason: { type: string }
+                        started_at: { type: string, format: date-time }
+                        finished_at: { type: string, format: date-time }
+                        start_event_id: { type: string }
+                        result_event_id: { type: string }
+                  coverage: { type: string, enum: [retained_audit_chain, verified_archives_and_retained_chain] }
+                  archived_history_excluded: { type: boolean, enum: [false] }
+                  scanned_events: { type: integer, minimum: 0 }
+                  archived_events: { type: integer, minimum: 0 }
+                  has_more: { type: boolean }
+                  next_before: { type: string, pattern: '^[0-9a-f]{32}$' }
+        '400': { description: Paramètre de pagination invalide }
+        '401': { description: Jeton absent ou invalide }
+        '403': { description: Permission d’audit transverse absente }
+        '409': { description: Curseur historique expiré }
+        '503': { description: Authorization ou audit historique indisponible }
+  /me/accounts:
+    get:
+      summary: Les comptes sur lesquels l'appelant peut ouvrir une session (ADR-0161)
+      description: >-
+        Les comptes actifs pour lesquels l'Authorization Service accorde session:create sur
+        vault:account:{id} aux rôles du jeton vérifié : la décision même que la création de
+        session demande. Le Vault la pose par lots ; aucune politique n'est réévaluée ailleurs.
+        Ni adresse de cible, ni identifiant de connexion, ni épinglage. La route ne prend aucun
+        paramètre : l'appelant est celui du jeton. Un compte du catalogue peut encore être refusé
+        à la création pour une autre raison qu'une politique (cible non épinglée, quota,
+        approbation exigée). Jamais de liste partielle : si une décision manque, 503.
+      operationId: listMyUsableAccounts
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Le catalogue, trié par identifiant, 500 comptes au plus
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [accounts, truncated]
+                properties:
+                  accounts:
+                    type: array
+                    maxItems: 500
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [id, name, protocol, approvalRequired]
+                      properties:
+                        id: { type: string }
+                        name: { type: string }
+                        protocol: { type: string }
+                        approvalRequired: { type: boolean }
+                  truncated: { type: boolean, description: Vrai quand d'autres comptes utilisables n'ont pas été rendus }
+        '400': { description: Un paramètre a été fourni }
+        '401': { description: Jeton absent ou invalide }
+        '422': { description: 'too_many_accounts : plus de 5 000 comptes actifs' }
+        '503': { description: Vault ou Authorization indisponible, ou réponse incomplète }
+  /me/sessions:
+    get:
+      summary: Les sessions que l'appelant a demandées (ADR-0161)
+      description: >-
+        Les sessions dont l'appelant est le demandeur, les plus récentes d'abord, chacune avec son
+        statut effectif à l'heure de la lecture. Le demandeur est l'utilisateur du jeton vérifié :
+        aucun identifiant d'utilisateur n'est accepté. Les champs sont ceux que GET /sessions/{id}
+        rend au demandeur. Pas d'écriture d'audit : le demandeur ne reçoit rien qu'il ne sache
+        déjà. Une ligne non attestée (ADR-0116) rend la page indisponible (503) : une page n'omet
+        jamais une session en silence. Une page filtrée par statut examine au plus 500 sessions ;
+        au-delà, next dit où reprendre.
+      operationId: listMySessions
+      security:
+        - bearerAuth: []
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+        - { name: status, in: query, description: Statut effectif, schema: { type: string, enum: [pending_approval, active, expired, terminated, denied] } }
+        - { name: before, in: query, description: "Le `next` de la page précédente.", schema: { type: string, maxLength: 256 } }
+      responses:
+        '200':
+          description: Une page des sessions de l'appelant
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions, next]
+                properties:
+                  sessions: { type: array, maxItems: 100, items: { $ref: "#/components/schemas/Session" } }
+                  next: { type: string, description: "Vide quand il n'y a plus rien." }
+        '400': { description: Paramètre inconnu, répété ou hors bornes, ou curseur qui n'est pas celui d'une page }
+        '401': { description: Jeton absent ou invalide }
+        '503': { description: Session Broker indisponible, ou une ligne de la page n'est pas attestée }
+  /me/activity:
+    get:
+      summary: L'activité de l'appelant sur une période fermée (ADR-0163)
+      description: >-
+        Les événements de la chaîne d'audit dont l'appelant est l'acteur, et les connexions
+        refusées sous son nom de connexion exact, les plus récents d'abord, lus sur l'historique
+        vérifié (chaîne, ancres et archives). L'utilisateur et le nom sont ceux du jeton vérifié :
+        seuls from et to sont acceptés, tout autre paramètre donne 400. Chaque événement n'a que
+        six champs, jamais ses détails (adresse, ticket, autre identité). Aucune permission
+        demandée et pas d'écriture d'audit : l'appelant ne lit que ce qu'il a fait. Un historique
+        non vérifiable donne 503, jamais une liste partielle, et ce n'est pas un verdict
+        d'intégrité (ADR-0119).
+      operationId: getMyActivity
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: from
+          required: true
+          description: Début inclus, RFC 3339.
+          schema: { type: string, format: date-time, maxLength: 64 }
+        - in: query
+          name: to
+          required: true
+          description: >-
+            Fin exclue, RFC 3339 : après from, au plus 31 jours plus tard, et pas après
+            l'horloge de l'Audit Service.
+          schema: { type: string, format: date-time, maxLength: 64 }
+      responses:
+        '200':
+          description: Au plus 200 événements, les plus récents ; truncated dit s'il y en avait d'autres
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MyActivity' }
+        '400': { description: Paramètres absents, en trop ou mal formés, ou période ouverte, future ou de plus de 31 jours }
+        '401': { description: Jeton absent ou invalide }
+        '429':
+          description: 'activity_busy : l''Audit Service sert déjà le nombre maximal de lectures simultanées'
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1, maximum: 300 }
+        '503': { description: Audit Service indisponible, ou historique non vérifiable }
+  /me/profile:
+    get:
+      summary: Le profil de l'appelant (ADR-0163)
+      description: >-
+        L'identité de l'utilisateur du jeton vérifié, telle que l'Authentication Service la
+        connaît à l'heure de la lecture, et l'état de son second facteur, en lecture seule.
+        Aucun paramètre accepté. Ni secret, ni identifiant ou clé publique d'une clé de sécurité.
+        Un compte désactivé ou supprimé depuis l'émission du jeton reçoit 401. Aucune permission
+        demandée et pas d'écriture d'audit. Le portail n'enrôle ni ne révoque aucun facteur :
+        l'enrôlement passe par un code d'administrateur, la révocation par la CLI.
+      operationId: getMyProfile
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Le profil de l'appelant
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MyProfile' }
+        '400': { description: Un paramètre de requête, quel qu'il soit }
+        '401': { description: Jeton absent ou invalide, ou compte désactivé ou supprimé depuis }
+        '503': { description: Authentication Service indisponible, ou réponse hors contrat }
+  /directory/users:
+    get:
+      tags: [identity]
+      summary: Résout les noms d'affichage des demandeurs (ADR-0214)
+      description: >-
+        Projection d'annuaire strictement bornée pour les pages de sessions. Requiert la
+        permission explicite `directory:users:read` sur `directory:users:*`, évaluée côté
+        serveur à partir des rôles du jeton vérifié. Accepte de 1 à 50 identifiants distincts
+        (`ids` répété), chacun limité à 256 octets. Aucun filtre, recherche, export, pagination
+        ou énumération d'annuaire. La Gateway résout le lot auprès d'Authentication sous mTLS ;
+        seuls `id` et `displayName` non vides des comptes actifs sont renvoyés. Les identifiants
+        inconnus, désactivés ou sans nom sont omis sans distinction. La lecture `directory.users.read`
+        est inscrite dans la chaîne d'audit avant la réponse ; seul le nombre d'identifiants est
+        enregistré, jamais les attributs de profil. Échec d'autorisation, d'Authentication ou
+        d'audit : aucun nom n'est renvoyé (503 ou 403). `Cache-Control: no-store`, aucune mise
+        en cache.
+      operationId: resolveDirectoryUsers
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: ids
+          required: true
+          style: form
+          explode: true
+          description: 1 à 50 identifiants distincts, répétés sous forme ids=id1&ids=id2.
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 50
+            uniqueItems: true
+            items: { type: string, minLength: 1, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$' }
+      responses:
+        '200':
+          description: Profils actifs trouvés ; les profils absents ou inactifs sont omis.
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectoryUsers' }
+        '400': { description: Paramètres inconnus, identifiants invalides, doublons ou lot hors limites }
+        '401': { description: Jeton absent ou invalide }
+        '403': { description: Permission directory:users:read absente }
+        '429': { description: Limite de requêtes de la Gateway atteinte ; réessayer après Retry-After }
+        '503': { description: Authorization, Authentication ou Audit indisponible, ou réponse amont hors contrat }
+  /reports/privileged-activity:
+    get:
+      summary: Relevé d'activité privilégiée sur une période fermée (ADR-0160)
+      description: >-
+        Agrégats calculés par l'Audit Service sur la chaîne d'audit et les archives, toutes
+        vérifiées dans la même lecture : actions, sessions par protocole, approbations,
+        break-glass, injections de secrets classées comme en ADR-0112, alertes par sévérité.
+        Aucun acteur, compte, cible ni adresse. Requiert la permission explicite
+        audit:activity-report:read sur audit:activity-report:all, qu'aucun rôle ne reçoit
+        implicitement. Le lecteur est celui du jeton vérifié ; la lecture est écrite dans la
+        chaîne (audit.activity_report.served) avant la réponse, sinon rien n'est servi (503).
+        Seuls from et to sont acceptés ; tout autre paramètre donne 400. Aucune réponse ne
+        porte un verdict d'intégrité (ADR-0119). report_digest est le SHA-256 de l'encodage
+        JSON de report : la même période redonne la même empreinte.
+      operationId: getPrivilegedActivityReport
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: from
+          required: true
+          description: Début inclus, RFC 3339.
+          schema: { type: string, format: date-time, maxLength: 64 }
+        - in: query
+          name: to
+          required: true
+          description: >-
+            Fin exclue, RFC 3339 : après from, au plus 92 jours plus tard, et pas après
+            l'horloge de l'Audit Service.
+          schema: { type: string, format: date-time, maxLength: 64 }
+      responses:
+        '200':
+          description: Le relevé, son empreinte et ce qui décrit ce calcul
+          headers:
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServedPrivilegedActivityReport' }
+        '400': { description: Paramètres absents, en trop ou mal formés, ou période ouverte, future ou de plus de 92 jours }
+        '401': { description: Jeton absent ou invalide }
+        '403': { description: Permission audit:activity-report:read absente }
+        '422': { description: 'range_too_large : plus de 1 000 000 d''événements dans la période' }
+        '429':
+          description: 'report_busy : l''Audit Service calcule déjà le nombre maximal de rapports simultanés'
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1, maximum: 300 }
+        '503': { description: Authorization ou Audit Service indisponible, chaîne ou archive non vérifiable, ou lecture non écrite }
   /recordings/search:
     get:
       tags: [sessions]
@@ -1272,6 +2969,102 @@ paths:
             l'audit : rien n'est servi, et la réponse ne dit rien des
             enregistrements.
 
+  /snippets:
+    get:
+      tags: [snippets]
+      summary: Liste les snippets de l'utilisateur authentifié
+      description: >-
+        Le propriétaire provient exclusivement du jeton vérifié par la Gateway.
+        Le texte est rendu comme texte brut. Réponse sans cache.
+      responses:
+        "200":
+          description: Bibliothèque personnelle
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snippets]
+                properties:
+                  snippets:
+                    type: array
+                    maxItems: 50
+                    items: { $ref: "#/components/schemas/Snippet" }
+        "400": { description: Paramètres de requête interdits }
+        "401": { description: Jeton absent ou invalide }
+        "503": { description: Stockage indisponible }
+    post:
+      tags: [snippets]
+      summary: Crée un snippet personnel
+      description: >-
+        Refuse les caractères de contrôle et les retours à la ligne. Le quota
+        de 50 snippets par utilisateur est appliqué côté serveur.
+      requestBody:
+        required: true
+        description: Objet JSON strict, 16 Kio maximum ; seules les clés title et text sont acceptées.
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SnippetInput" }
+      responses:
+        "201":
+          description: Snippet créé
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Snippet" }
+        "400": { description: Corps invalide ou texte non conforme }
+        "401": { description: Jeton absent ou invalide }
+        "409": { description: Quota personnel atteint }
+        "413": { description: Corps trop volumineux }
+        "415": { description: Content-Type doit être application/json }
+        "503": { description: Stockage indisponible }
+  /snippets/{snippetId}:
+    parameters:
+      - name: snippetId
+        in: path
+        required: true
+        schema: { type: string, pattern: '^snp_[a-f0-9]{32}$' }
+    get:
+      tags: [snippets]
+      summary: Lit un snippet appartenant à l'utilisateur authentifié
+      responses:
+        "200":
+          description: Snippet
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Snippet" }
+        "400": { description: Paramètres de requête interdits }
+        "401": { description: Jeton absent ou invalide }
+        "404": { description: Snippet absent ou appartenant à un autre utilisateur }
+        "503": { description: Stockage indisponible }
+    put:
+      tags: [snippets]
+      summary: Remplace le titre et le texte d'un snippet personnel
+      requestBody:
+        required: true
+        description: Objet JSON strict, 16 Kio maximum ; seules les clés title et text sont acceptées.
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SnippetInput" }
+      responses:
+        "200":
+          description: Snippet modifié
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Snippet" }
+        "400": { description: Paramètres de requête interdits, corps invalide ou texte non conforme }
+        "401": { description: Jeton absent ou invalide }
+        "404": { description: Snippet absent ou appartenant à un autre utilisateur }
+        "413": { description: Corps trop volumineux }
+        "415": { description: Content-Type doit être application/json }
+        "503": { description: Stockage indisponible }
+    delete:
+      tags: [snippets]
+      summary: Supprime un snippet personnel
+      responses:
+        "204": { description: Snippet supprimé }
+        "400": { description: Paramètres de requête interdits }
+        "401": { description: Jeton absent ou invalide }
+        "404": { description: Snippet absent ou appartenant à un autre utilisateur }
+        "503": { description: Stockage indisponible }
   /vault/accounts:
     get:
       tags: [vault]
@@ -1487,6 +3280,212 @@ paths:
               schema: { type: integer, minimum: 1 }
         "503": { description: L'audit ou une dépendance du Vault ne répond pas ; aucun changement non audité n'est appliqué. }
 
+  /vault/accounts/{accountId}/browser-sftp-policy:
+    parameters:
+      - name: accountId
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      tags: [vault]
+      summary: Configure les directions SFTP autorisées dans le navigateur (ADR-0202)
+      description: >
+        Active séparément l'envoi et la réception depuis le navigateur pour un compte SSH.
+        Les deux directions sont désactivées par défaut. Le Session Broker vérifie cette
+        politique avant de délivrer un ticket ; le SSH Proxy la reçoit dans la session et
+        refuse les opérations non autorisées. Le changement est réservé à l'administrateur
+        du compte (`vault:account-admin:{accountId}`, action `vault:account:browser-sftp-policy`)
+        et est audité avant persistance. L'identité et les rôles viennent du jeton vérifié.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [browserSftpPolicy]
+              properties:
+                browserSftpPolicy: { $ref: "#/components/schemas/BrowserSFTPPolicy" }
+      responses:
+        "200":
+          description: Politique mise à jour
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [browserSftpPolicy]
+                properties:
+                  browserSftpPolicy: { $ref: "#/components/schemas/BrowserSFTPPolicy" }
+        "400": { description: Le compte n'est pas SSH ou la politique est mal formée. }
+        "403": { description: L'appelant n'administre pas ce compte. }
+        "404": { description: Compte inconnu ou désactivé. }
+        "429": { description: Le budget de modification du compte est épuisé. }
+        "503": { description: Audit ou Vault indisponible ; la politique n'est pas modifiée. }
+
+  /vault/accounts/{accountId}/ssh-tunnel-policy:
+    parameters:
+      - name: accountId
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      tags: [vault]
+      summary: Configure les destinations du transfert local SSH (ADR-0204)
+      description: >
+        Déclare une liste fermée de destinations TCP exactes accessibles par
+        transfert local SSH (`direct-tcpip`). La liste est vide par défaut et
+        limitée à 32 entrées ; chaque entrée est un nom DNS ASCII ou une IP
+        littérale et un port TCP explicite. Aucun wildcard ni plage de ports.
+        Le droit `session:tunnel:open` sur `ssh-tunnel:account:{accountId}` est
+        vérifié à la création de session ; le proxy vérifie ce droit lié à la
+        session et l'allowlist à chaque ouverture. Les ouvertures sont auditées
+        avant le premier octet, les fermetures avec volumes et durée. Le contenu
+        du tunnel n'est ni enregistré ni inspecté (dérogation explicite à ADR-0008).
+        Les adresses DNS sont résolues et filtrées par le proxy avant connexion.
+        `-D` reste limité à la même allowlist ; un endpoint SSH autorisé peut servir
+        de saut `ProxyJump`, que le proxy ne peut distinguer sans inspection.
+        Réservé à l'administrateur du compte (`vault:account:ssh-tunnel-policy`)
+        et audité avant persistance ; l'identité et les rôles viennent du jeton vérifié.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sshTunnelPolicy]
+              properties:
+                sshTunnelPolicy: { $ref: "#/components/schemas/SSHTunnelPolicy" }
+      responses:
+        "200":
+          description: Politique mise à jour
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sshTunnelPolicy]
+                properties:
+                  sshTunnelPolicy: { $ref: "#/components/schemas/SSHTunnelPolicy" }
+        "400": { description: Le compte n'est pas SSH ou la politique est mal formée. }
+        "403": { description: L'appelant n'administre pas ce compte. }
+        "404": { description: Compte inconnu ou désactivé. }
+        "429": { description: Le budget de modification du compte est épuisé. }
+        "503": { description: Audit ou Vault indisponible ; la politique n'est pas modifiée. }
+
+  /vault/accounts/{accountId}/screen-profile:
+    parameters:
+      - name: accountId
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      tags: [vault]
+      summary: Règle le profil d'écran d'un compte RDP (ADR-0132)
+      description: >
+        Ce qu'une session sur un compte RDP peut utiliser pour son écran :
+        canaux permis (`graphics`, le pipeline graphique ; `bitmap`, les mises à
+        jour bitmap) et profondeurs de couleur permises (16, 32), avec leurs
+        défauts. L'opérateur choisit dans ces limites à l'ouverture de l'écran.
+        `null` retire le profil : tout est permis, `graphics` et 32 bits par
+        défaut. Réservé à l'administrateur du compte (politique sur
+        `vault:account-admin:{accountId}`, action `vault:account:screen-profile`).
+        L'auteur et ses rôles viennent du jeton vérifié, jamais du corps ; le
+        changement est audité (`vault.screen_profile_set`) avant d'être appliqué.
+        La Gateway borne ces écritures par identité, comme l'approbation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [screenProfile]
+              properties:
+                screenProfile:
+                  oneOf:
+                    - { $ref: "#/components/schemas/ScreenProfile" }
+                    - { type: "null" }
+      responses:
+        "200":
+          description: Profil mis à jour
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  screenProfile:
+                    oneOf:
+                      - { $ref: "#/components/schemas/ScreenProfile" }
+                      - { type: "null" }
+        "400": { description: Profil invalide (ensemble vide ou inconnu, doublon, défaut hors de son ensemble), ou compte qui n'est pas RDP. }
+        "403": { description: L'appelant n'administre pas ce compte. }
+        "404": { description: Compte inconnu ou désactivé. }
+        "429":
+          description: Le budget par utilisateur de modification de compte est épuisé ; réessayer après Retry-After.
+          headers:
+            Retry-After:
+              description: Secondes avant le prochain jeton.
+              schema: { type: integer, minimum: 1 }
+        "503": { description: L'audit ou une dépendance du Vault ne répond pas ; aucun changement non audité n'est appliqué. }
+
+  /vault/accounts/{accountId}/kerberos:
+    parameters:
+      - name: accountId
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      tags: [vault]
+      summary: Règle le royaume et les KDC Kerberos d'un compte RDP (ADR-0100)
+      description: >
+        Posés, les sessions du compte s'authentifient par Kerberos seul :
+        NTLM n'est alors ni proposé ni envoyé, et un KDC ou une cible qui
+        refuse Kerberos refuse la session, sans repli. `null` les retire :
+        NTLMv2, comme avant. Les KDC sont explicites (aucune découverte DNS).
+        Le principal de service n'est jamais fourni : le proxy le tire du nom
+        épinglé du compte (`TERMSRV/<targetDomain>`, ADR-0071), qui doit donc
+        être un nom d'hôte et non une adresse IP. Le nom d'utilisateur du
+        compte est un nom du royaume, sans `DOMAINE\` ni `@royaume`.
+        Réservé à l'administrateur du compte (politique sur
+        `vault:account-admin:{accountId}`, action `vault:account:kerberos`).
+        L'auteur et ses rôles viennent du jeton vérifié, jamais du corps ; le
+        changement est audité (`vault.kerberos_set`) avant d'être appliqué.
+        La Gateway borne ces écritures par identité, comme l'approbation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kerberos]
+              properties:
+                kerberos:
+                  oneOf:
+                    - { $ref: "#/components/schemas/KerberosSettings" }
+                    - { type: "null" }
+      responses:
+        "200":
+          description: Réglages mis à jour, sous leur forme canonique (royaume en majuscules, chaque KDC en `hôte:port`).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  kerberos:
+                    oneOf:
+                      - { $ref: "#/components/schemas/KerberosSettings" }
+                      - { type: "null" }
+        "400": { description: Réglages invalides (royaume, aucun KDC ou plus de quatre, KDC qui n'est pas un hôte ou hôte:port, doublon), ou compte qui n'est pas RDP. }
+        "403": { description: L'appelant n'administre pas ce compte. }
+        "404": { description: Compte inconnu ou désactivé. }
+        "409": { description: Le nom épinglé du compte est une adresse IP ; un ticket Kerberos nomme un hôte. }
+        "429":
+          description: Le budget par utilisateur de modification de compte est épuisé ; réessayer après Retry-After.
+          headers:
+            Retry-After:
+              description: Secondes avant le prochain jeton.
+              schema: { type: integer, minimum: 1 }
+        "503": { description: L'audit ou une dépendance du Vault ne répond pas ; aucun changement non audité n'est appliqué. }
+
   /vault/accounts/{accountId}/rotate:
     parameters:
       - name: accountId
@@ -1561,11 +3560,16 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Policy" }
-
+        "400":
+          description: >-
+            Le corps est invalide (le corps dit pourquoi). En particulier, un `allow` dont le motif
+            de ressource couvrirait le break-glass sans le nommer (`*`, `b*`, `breakglass*`,
+            `breakglass-*`) est refusé : un `allow` accorde le break-glass seulement si son motif
+            commence par `breakglass:` ou `breakglass-approve:` (ADR-0191).
         "403":
           description: L'appelant ne peut pas créer de politique ; le corps dit pourquoi.
         "409":
-          description: Une politique pour ce rôle, ce motif de ressource et cet effet existe déjà (ADR-0043).
+          description: Une politique pour ce rôle, ces motifs de ressource et d’action et cet effet existe déjà (ADR-0043, ADR-0114).
         "503":
           description: Le magasin des politiques ne répond pas ; rien n'est créé. Le corps ne dit pas la cause (ADR-0043).
 
@@ -1634,6 +3638,17 @@ components:
       name: pageSize
       in: query
       schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+    HierarchyIfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: ETag de la révision globale de hiérarchie lue précédemment (`"hierarchy-N"`).
+      schema: { type: string, pattern: '^"hierarchy-[0-9]+"$' }
     SessionId:
       name: sessionId
       in: path
@@ -1641,6 +3656,274 @@ components:
       schema: { type: string, format: uuid }
 
   schemas:
+    MyProfile:
+      type: object
+      additionalProperties: false
+      required: [id, username, displayName, identitySource, roles, mfa]
+      properties:
+        id: { type: string }
+        username: { type: string, maxLength: 1024 }
+        displayName: { type: string, maxLength: 1024 }
+        identitySource: { type: string, enum: [local, oidc, ldap] }
+        roles: { type: array, maxItems: 256, items: { type: string, maxLength: 1024 } }
+        mfa:
+          type: object
+          additionalProperties: false
+          required: [totp, securityKeys]
+          properties:
+            totp: { type: boolean, description: Un secret TOTP est enregistré }
+            securityKeys:
+              type: array
+              maxItems: 16
+              description: De la plus ancienne à la plus récente
+              items:
+                type: object
+                additionalProperties: false
+                required: [createdAt]
+                properties:
+                  createdAt: { type: string, format: date-time }
+                  lastUsedAt: { type: string, format: date-time, description: Absent si la clé n'a jamais signé de connexion }
+    DirectoryUsers:
+      type: object
+      additionalProperties: false
+      required: [users]
+      properties:
+        users:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, displayName]
+            properties:
+              id: { type: string, minLength: 1, maxLength: 256 }
+              displayName: { type: string, minLength: 1, maxLength: 1024 }
+    MyActivity:
+      type: object
+      additionalProperties: false
+      required: [from, to, asOf, events, truncated]
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        asOf: { type: string, format: date-time, description: Heure de la lecture, à l'horloge de l'Audit Service }
+        events:
+          type: array
+          maxItems: 200
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, at, action, result, resourceType, resourceId]
+            properties:
+              id: { type: string, maxLength: 256 }
+              at: { type: string, format: date-time }
+              action: { type: string, maxLength: 256, description: "Par exemple session.create, auth.login, auth.login_refused" }
+              result: { type: string, enum: [success, failure] }
+              resourceType: { type: string, maxLength: 256 }
+              resourceId: { type: string, maxLength: 256 }
+        truncated: { type: boolean, description: Vrai si la période contient plus de 200 événements de l'appelant }
+    ServedPrivilegedActivityReport:
+      type: object
+      required: [report, report_digest, as_of, coverage, scanned_events, archived_events, served_event_id]
+      properties:
+        report: { $ref: '#/components/schemas/PrivilegedActivityReport' }
+        report_digest: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 de l'encodage JSON de report }
+        as_of: { type: string, format: date-time }
+        coverage: { type: string, enum: [retained_audit_chain, verified_archives_and_retained_chain] }
+        scanned_events: { type: integer, minimum: 0 }
+        archived_events: { type: integer, minimum: 0 }
+        served_event_id: { type: string, description: L'événement audit.activity_report.served de cette lecture }
+    PrivilegedActivityReport:
+      type: object
+      description: >-
+        Version 1. Ne dépend que des événements de [from, to) ; l'ordre des champs est fixe,
+        les listes sont triées.
+      required: [version, from, to, events_in_period, by_action, sessions, approvals, break_glass, secret_injections, alerts]
+      properties:
+        version: { type: integer, enum: [1] }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        events_in_period: { type: integer, minimum: 0 }
+        first_event_id: { type: string, description: Absent pour une période vide }
+        last_event_id: { type: string, description: Absent pour une période vide }
+        last_event_hash: { type: string, pattern: '^[0-9a-f]+$', description: Absent pour une période vide }
+        by_action:
+          type: array
+          items:
+            type: object
+            required: [action, succeeded, failed]
+            properties:
+              action: { type: string }
+              succeeded: { type: integer, minimum: 0 }
+              failed: { type: integer, minimum: 0 }
+        sessions:
+          type: array
+          description: Événements de session réussis par protocole ; unknown pour un événement sans protocole.
+          items:
+            type: object
+            required: [protocol, created, connected, terminated, expired]
+            properties:
+              protocol: { type: string, pattern: '^[a-z0-9]{1,32}$' }
+              created: { type: integer, minimum: 0 }
+              connected: { type: integer, minimum: 0 }
+              terminated: { type: integer, minimum: 0 }
+              expired: { type: integer, minimum: 0 }
+        approvals: { $ref: '#/components/schemas/ActivityDecisionCounts' }
+        break_glass: { $ref: '#/components/schemas/ActivityDecisionCounts' }
+        secret_injections:
+          type: object
+          required: [completed, failed, outcome_unknown]
+          properties:
+            completed: { type: integer, minimum: 0 }
+            failed: { type: integer, minimum: 0 }
+            outcome_unknown: { type: integer, minimum: 0 }
+        alerts:
+          type: object
+          required: [detected, acknowledged]
+          properties:
+            detected: { $ref: '#/components/schemas/ActivitySeverityCounts' }
+            acknowledged: { $ref: '#/components/schemas/ActivitySeverityCounts' }
+    ActivityDecisionCounts:
+      type: object
+      required: [requested, approved, rejected]
+      properties:
+        requested: { type: integer, minimum: 0 }
+        approved: { type: integer, minimum: 0 }
+        rejected: { type: integer, minimum: 0 }
+    ActivitySeverityCounts:
+      type: object
+      required: [info, low, medium, high, critical, unknown]
+      properties:
+        info: { type: integer, minimum: 0 }
+        low: { type: integer, minimum: 0 }
+        medium: { type: integer, minimum: 0 }
+        high: { type: integer, minimum: 0 }
+        critical: { type: integer, minimum: 0 }
+        unknown: { type: integer, minimum: 0 }
+    SessionAlert:
+      type: object
+      required: [id, rule_id, rule_version, source_event_id, session_id, severity, status, summary, detected_at, created_at, revision]
+      properties:
+        id: { type: string, pattern: '^alert_[0-9a-f]{32}$' }
+        rule_id: { type: string }
+        rule_version: { type: string }
+        source_event_id: { type: string }
+        session_id: { type: string }
+        severity: { type: string, enum: [info, low, medium, high, critical] }
+        status: { type: string, enum: [unacknowledged, acknowledged] }
+        summary: { type: string, maxLength: 512 }
+        detected_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        revision: { type: integer, minimum: 1 }
+        acknowledged_at: { type: string, format: date-time }
+        acknowledged_by: { type: string }
+        acknowledgement_event_id: { type: string }
+    SessionAlertSummary:
+      type: object
+      required: [unacknowledged_count, by_severity, as_of, durable]
+      properties:
+        unacknowledged_count: { type: integer, minimum: 0 }
+        by_severity:
+          type: object
+          required: [info, low, medium, high, critical]
+          properties:
+            info: { type: integer, minimum: 0 }
+            low: { type: integer, minimum: 0 }
+            medium: { type: integer, minimum: 0 }
+            high: { type: integer, minimum: 0 }
+            critical: { type: integer, minimum: 0 }
+        as_of: { type: string, format: date-time }
+        durable: { type: boolean }
+    SessionAlertAcknowledgementRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_revision]
+      properties:
+        expected_revision: { type: integer, format: int64, minimum: 1 }
+    SessionAlertAcknowledgement:
+      type: object
+      additionalProperties: false
+      required: [id, status, revision, acknowledged_at, acknowledged_by, acknowledgement_event_id]
+      properties:
+        id: { type: string, pattern: '^alert_[0-9a-f]{32}$' }
+        status: { type: string, enum: [acknowledged] }
+        revision: { type: integer, format: int64, minimum: 2 }
+        acknowledged_at: { type: string, format: date-time }
+        acknowledged_by: { type: string, minLength: 1, maxLength: 256 }
+        acknowledgement_event_id: { type: string, minLength: 1, maxLength: 256 }
+    SetApprovalManagerRequest:
+      type: object
+      additionalProperties: false
+      required: [managerUserId]
+      properties:
+        managerUserId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+    ApprovalHierarchyRelation:
+      type: object
+      additionalProperties: false
+      required: [userId, managerUserId, updatedAt]
+      properties:
+        userId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+        managerUserId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+        updatedAt: { type: string, format: date-time }
+    ApprovalHierarchyList:
+      allOf:
+        - $ref: "#/components/schemas/PagedResponse"
+        - type: object
+          additionalProperties: false
+          required: [items, revision]
+          properties:
+            items:
+              type: array
+              items: { $ref: "#/components/schemas/ApprovalHierarchyRelation" }
+            revision: { type: integer, format: int64, minimum: 0 }
+    ApprovalHierarchyManager:
+      type: object
+      additionalProperties: false
+      required: [userId, managerUserId, revision, updatedAt]
+      properties:
+        userId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+        managerUserId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+        revision: { type: integer, format: int64, minimum: 1 }
+        updatedAt: { type: string, format: date-time }
+    ApprovalHierarchyManagerView:
+      type: object
+      additionalProperties: false
+      required: [userId, manager, revision]
+      properties:
+        userId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+        manager:
+          anyOf:
+            - type: object
+              additionalProperties: false
+              required: [userId, updatedAt]
+              properties:
+                userId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+                updatedAt: { type: string, format: date-time }
+            - type: "null"
+        revision: { type: integer, format: int64, minimum: 0 }
+    ApprovalHierarchyDelete:
+      type: object
+      additionalProperties: false
+      required: [revision]
+      properties:
+        revision: { type: integer, format: int64, minimum: 0 }
+    ApprovalHierarchyReport:
+      type: object
+      additionalProperties: false
+      required: [userId, updatedAt]
+      properties:
+        userId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$" }
+        updatedAt: { type: string, format: date-time }
+    ApprovalHierarchyReports:
+      allOf:
+        - $ref: "#/components/schemas/PagedResponse"
+        - type: object
+          additionalProperties: false
+          required: [items, revision]
+          properties:
+            items:
+              type: array
+              items: { $ref: "#/components/schemas/ApprovalHierarchyReport" }
+            revision: { type: integer, format: int64, minimum: 0 }
     Error:
       type: object
       required: [code, message]
@@ -1669,15 +3952,44 @@ components:
           description: >
             ADR-0065 — pour `required`, les facteurs que le compte détient et que ses rôles admettent ;
             pour `enrollment_required`, ceux qu'il peut enrôler. Un rôle strict
-            (`MFA_PHISHING_RESISTANT_ROLES`) n'admet que `webauthn`.
-          items: { type: string, enum: [totp, webauthn] }
+            (`MFA_PHISHING_RESISTANT_ROLES`) n'admet que `webauthn`. `recovery` (ADR-0177, livré) :
+            pour `required` seulement, à côté d'un facteur détenu, quand le compte a un code
+            inutilisé. `push` (ADR-0179, livré) : quand `MFA_PUSH_APPROVAL=on`, pour `required` seulement. Jamais pour un rôle strict.
+          items: { type: string, enum: [totp, webauthn, recovery, push] }
         webauthn: { type: object, description: Les options de `navigator.credentials.get`, quand le compte a une clé }
+        trustDeviceDays: { type: integer, minimum: 1, maximum: 30, description: "ADR-0178 : durée proposée au titulaire, uniquement pour une connexion non stricte et quand MFA_TRUST_DEVICE_DAYS est activé" }
     MFACodeRequest:
       type: object
       required: [challenge, code]
       properties:
         challenge: { type: string }
         code: { type: string, pattern: "^[0-9]{6}$" }
+        trustDevice: { type: boolean, default: false, description: "ADR-0178 : après vérification réussie, la Gateway pose le cookie HttpOnly ob_trusted_device ; jamais pour un rôle strict" }
+        deviceName: { type: string, maxLength: 64, description: "ADR-0175/0178 : nom facultatif du navigateur de confiance" }
+    SecretActionStepUpChallenge:
+      type: object
+      required: [challenge, expires_in, factors]
+      properties:
+        challenge: { type: string, description: "Challenge opaque, lié à la session et à l'action, valable 120 secondes" }
+        expires_in: { type: integer, const: 120 }
+        factors:
+          type: array
+          minItems: 1
+          items: { type: string, enum: [totp, webauthn] }
+        webauthn:
+          type: object
+          description: Options WebAuthn pour navigator.credentials.get, si le facteur est proposé.
+    SecretInjectionProof:
+      type: object
+      additionalProperties: false
+      required: [challenge, factor]
+      properties:
+        challenge: { type: string, minLength: 1 }
+        factor: { type: string, enum: [totp, webauthn] }
+        totp_code: { type: string, pattern: "^[0-9]{6,8}$", description: "Code TOTP ; obligatoire si factor=totp" }
+        webauthn_response:
+          type: object
+          description: Assertion renvoyée par navigator.credentials.get ; obligatoire si factor=webauthn.
     IdentityProviderInfo:
       description: Ce que la page de connexion sait d'un fournisseur ou d'un annuaire (ADR-0076)
       type: object
@@ -1685,6 +3997,13 @@ components:
       properties:
         id: { type: string, description: "`[a-z0-9-]{1,32}`, ou vide pour celui des variables `OIDC_*`/`LDAP_*`" }
         label: { type: string, description: "Le libellé déclaré ; vide pour celui des variables" }
+        applications:
+          type: array
+          items: { type: string, enum: [admin-ui, user-portal] }
+          description: >
+            Fournisseur OIDC seulement (ADR-0169) : les applications où il est
+            offert. `user-portal` y figure si une URL de retour du portail est
+            déclarée. Absent : l'Admin UI seulement.
     LoginRequest:
       type: object
       required: [username, password]
@@ -1699,6 +4018,39 @@ components:
         refreshToken: { type: string }
         expiresIn: { type: integer, description: "secondes" }
 
+    Capabilities:
+      type: object
+      required: [capabilities]
+      properties:
+        capabilities:
+          type: object
+          description: Nom de capacité → permise pour l'appelant
+          additionalProperties: { type: boolean }
+          example:
+            accounts.list: true
+            accounts.onboard: true
+            accounts.rotate: true
+            accounts.disable: false
+            accounts.pin: true
+            accounts.approval: false
+            accounts.screenProfile: false
+            accounts.browserSFTPPolicy: false
+            accounts.kerberos: false
+            policies.create: false
+            sessions.create: true
+            sessions.breakglass: false
+            sessions.approve: false
+            sessions.reviewBreakGlass: false
+            sessions.read: false
+            sessions.terminate: false
+            secrets.inject: false
+            secrets.paste: false
+            recordings.read: false
+            audit.secretInjections: false
+            audit.activityReport: false
+            approvalHierarchy.read: false
+            approvalHierarchy.manage: false
+            approvalHierarchy.reports: false
     User:
       type: object
       properties:
@@ -1722,7 +4074,7 @@ components:
         protocol:
           type: string
           enum: [ssh, vnc, rdp]
-          description: Must match the stored account protocol. An RDP session is connectable only where the installation set RDP_ENABLED=true at the Broker and at the screen proxy (ADR-0088); otherwise connect answers 409.
+          description: Must match the stored account protocol. An RDP session is connectable unless the installation set RDP_ENABLED=false at the Broker or at the screen proxy (ADR-0088; on by default since 13 November 2026); then connect answers 409.
         justification: { type: string, minLength: 10 }
         durationMinutes: { type: integer, default: 60, maximum: 480 }
         breakGlass:
@@ -1746,12 +4098,13 @@ components:
 
     Session:
       type: object
+      required: [id, status, protocol, requestedBy, privilegedAccountId, justification, breakGlass, createdAt, expiresAt]
       properties:
         id: { type: string, format: uuid }
         status: { $ref: "#/components/schemas/SessionStatus" }
         protocol: { type: string }
-        targetHost: { type: string }
         requestedBy: { type: string, format: uuid }
+        privilegedAccountId: { type: string, format: uuid }
         justification: { type: string }
         breakGlass:
           type: boolean
@@ -1766,7 +4119,7 @@ components:
         ticket:
           type: string
           description: Référence de la demande d'approbation (ADR-0067).
-        createdAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time, description: "Horodatage de création, renvoyé par le Session Broker (ADR-0198)." }
         expiresAt:
           type: string
           format: date-time
@@ -1781,6 +4134,17 @@ components:
             Qui a approuvé ou rejeté une demande break-glass (ADR-0011) ; absent
             pour toute session qui n'a pas fait l'objet d'une décision.
         decidedAt: { type: string, format: date-time }
+        breakGlassReview:
+          type: object
+          description: >
+            La revue que doit un break-glass accordé (ADR-0193) ; absent pour
+            toute autre session, et pour un break-glass accordé avant ADR-0193.
+          required: [owed]
+          properties:
+            owed: { type: boolean, description: Toujours vrai quand l'objet est présent. }
+            reviewedBy: { type: string, description: Le relecteur ; absent tant que la revue est due. }
+            reviewedAt: { type: string, format: date-time }
+            outcome: { type: string, enum: [justified, unjustified] }
 
     ConnectionTicket:
       type: object
@@ -1793,11 +4157,105 @@ components:
 
     ScreenAttach:
       type: object
-      required: [protocol, attach, expiresAt]
+      required: [protocol, attach, attachId, expiresAt]
       properties:
         protocol: { type: string, enum: [vnc, rdp] }
-        attach: { type: string, example: "/sessions/session-id/screen", description: "Chemin WebSocket même origine ; l'authentification est le cookie HttpOnly d'attachement, pas le bearer token" }
+        attach: { type: string, example: "/sessions/session-id/screen", description: "Chemin WebSocket même origine ; cookie HttpOnly au handshake puis ticket à usage unique dans le premier message applicatif" }
+        attachId: { type: string, minLength: 32, maxLength: 64, description: "Identifiant opaque de cette connexion, généré par la Gateway." }
         expiresAt: { type: string, format: date-time }
+
+    TerminalAttach:
+      type: object
+      additionalProperties: false
+      required: [protocol, attach, attachId, expiresAt]
+      properties:
+        protocol: { type: string, const: ssh }
+        attach: { type: string, example: "/sessions/session-id/terminal", description: "Chemin WebSocket même origine ; cookie HttpOnly au handshake puis ticket à usage unique dans le premier message applicatif" }
+        attachId: { type: string, minLength: 32, maxLength: 64, description: "Identifiant opaque de cette connexion, généré par la Gateway." }
+        expiresAt: { type: string, format: date-time, description: "Expiration de l'autorisation de connexion proxy ; le ticket de rattachement reste limité à 30 secondes." }
+
+    SFTPAttach:
+      type: object
+      additionalProperties: false
+      required: [protocol, channel, attach, attachId, expiresAt, browserSftpPolicy]
+      properties:
+        protocol: { type: string, const: ssh }
+        channel: { type: string, const: sftp }
+        attach: { type: string, example: "/sessions/session-id/sftp", description: "Chemin WebSocket même origine ; cookie HttpOnly au handshake puis ticket à usage unique dans le premier message applicatif" }
+        attachId: { type: string, minLength: 32, maxLength: 64, description: "Identifiant opaque de cette connexion SFTP, généré par la Gateway." }
+        expiresAt: { type: string, format: date-time, description: "Expiration de l'autorisation de connexion proxy ; le ticket de rattachement reste limité à 30 secondes." }
+        browserSftpPolicy: { $ref: "#/components/schemas/BrowserSFTPPolicy" }
+
+    SSHTunnelPolicy:
+      type: object
+      additionalProperties: false
+      required: [destinations]
+      properties:
+        destinations:
+          type: array
+          maxItems: 32
+          items:
+            type: object
+            additionalProperties: false
+            required: [host, port]
+            properties:
+              host: { type: string, minLength: 1, maxLength: 253, description: "Nom DNS ASCII ou IP littérale normalisée ; pas de wildcard ni d'URL." }
+              port: { type: integer, minimum: 1, maximum: 65535 }
+
+    BrowserSFTPPolicy:
+      type: object
+      additionalProperties: false
+      required: [uploadEnabled, downloadEnabled]
+      properties:
+        uploadEnabled: { type: boolean, description: "Autorise uniquement l'envoi depuis le navigateur ; false par défaut sur chaque compte." }
+        downloadEnabled: { type: boolean, description: "Autorise uniquement la réception dans le navigateur ; false par défaut sur chaque compte." }
+
+    WebSocketAttachTicketRequest:
+      type: object
+      additionalProperties: false
+      required: [attachId]
+      properties:
+        attachId: { type: string, minLength: 32, maxLength: 64, description: "Identifiant opaque généré par la Gateway pour une connexion et un volet ; il n'est pas un secret d'authentification." }
+
+    WebSocketAttachTicket:
+      type: object
+      additionalProperties: false
+      required: [ticket, attachId, protocol, channel, expiresAt]
+      properties:
+        ticket: { type: string, minLength: 43, maxLength: 128, description: "Ticket opaque, à usage unique, non journalisé et non réutilisable." }
+        attachId: { type: string, minLength: 32, maxLength: 64 }
+        protocol: { type: string, enum: [ssh, vnc, rdp] }
+        channel: { type: string, enum: [screen, terminal, sftp] }
+        expiresAt: { type: string, format: date-time, description: "Au plus 30 secondes après l'émission." }
+
+    TerminalAttachAck:
+      type: object
+      additionalProperties: false
+      required: [type, protocol, channel, attachId]
+      properties:
+        type: { type: string, const: attached }
+        protocol: { type: string, const: ssh }
+        channel: { type: string, const: terminal }
+        attachId: { type: string, minLength: 32, maxLength: 64 }
+
+    SFTPAttachAck:
+      type: object
+      additionalProperties: false
+      required: [type, protocol, channel, attachId]
+      properties:
+        type: { type: string, const: attached }
+        protocol: { type: string, const: ssh }
+        channel: { type: string, const: sftp }
+        attachId: { type: string, minLength: 32, maxLength: 64 }
+
+    TerminalResize:
+      type: object
+      additionalProperties: false
+      required: [type, cols, rows]
+      properties:
+        type: { type: string, const: resize }
+        cols: { type: integer, minimum: 20, maximum: 300 }
+        rows: { type: integer, minimum: 5, maximum: 100 }
 
     CommandRecording:
       type: object
@@ -1858,8 +4316,34 @@ components:
         frameData:
           type: string
           format: byte
-          description: Image PNG encodée en base64 ; taille brute maximale de 4 Mio par segment.
-        codec: { type: string, enum: [png] }
+          description: >-
+            En base64. Codec `png` : une image clé, le PNG entier. Codec `png-delta-v1` : une
+            image partielle (ADR-0092), le message `FRAME_DELTA` du flux écran (ADR-0071 §6) tel
+            que l'opérateur l'a reçu ; ses rectangles remplacent les pixels de l'image qui la
+            précède. Codec `clipboard-text-v1` : un texte passé par le presse-papiers (ADR-0096 §4),
+            le message `CLIPBOARD` du flux écran (type 5 : en-tête commun, un octet de sens, 1 vers
+            la cible ou 2 depuis la cible, trois octets réservés à zéro, puis le texte en UTF-8,
+            sans NUL, de 32 763 unités UTF-16 au plus) ; ce n'est pas une image, l'écran reste celui
+            de l'image qui le précède. Taille brute maximale de 4 Mio par segment.
+        codec: { type: string, enum: [png, png-delta-v1, clipboard-text-v1] }
+
+    SnippetInput:
+      type: object
+      additionalProperties: false
+      required: [title, text]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 80, description: "Titre UTF-8 de 1 à 80 octets, sans caractère de contrôle." }
+        text: { type: string, minLength: 1, maxLength: 4096, description: "Texte UTF-8 de 1 à 4096 octets, monoligne et sans caractère de contrôle ; rendu en texte brut, jamais comme HTML." }
+    Snippet:
+      type: object
+      additionalProperties: false
+      required: [id, title, text, createdAt, updatedAt]
+      properties:
+        id: { type: string, pattern: '^snp_[a-f0-9]{32}$' }
+        title: { type: string, maxLength: 80 }
+        text: { type: string, maxLength: 4096 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
 
     PrivilegedAccountInput:
       type: object
@@ -1874,6 +4358,61 @@ components:
         rotationIntervalDays: { type: integer, minimum: 1, maximum: 365, description: "Obligatoire pour rotationPolicy scheduled, refusé pour les autres (400) — ADR-0040. Le Vault fait tourner le compte cet intervalle après sa dernière rotation (ou sa création)." }
         hostKey: { type: string, example: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…", description: "Obligatoire pour SSH ; vide pour VNC/RDP, qui exigent ensuite PUT /vault/accounts/{accountId}/tls-pin (ADR-0071). Pour SSH : clé d'hôte publique relevée sur la cible ou ligne known_hosts (ADR-0039), ou autorité @cert-authority (ADR-0048), avec lignes @revoked possibles (ADR-0054)." }
 
+    ConnectRequest:
+      type: object
+      description: Corps facultatif de POST /sessions/{sessionId}/connect (ADR-0132, ADR-0201).
+      properties:
+        transport:
+          type: string
+          enum: [native, web_terminal, web_sftp]
+          default: native
+          description: "web_terminal et web_sftp sont réservés au SSH dans le navigateur ; web_sftp exige les opt-ins de déploiement et du compte cible. La Gateway ne retourne jamais le ticket proxy."
+        screen:
+          type: object
+          description: Choix d'écran de l'opérateur, RDP seulement ; un champ absent prend le défaut du compte.
+          additionalProperties: false
+          properties:
+            channel: { type: string, enum: [graphics, bitmap] }
+            colorDepth: { type: integer, enum: [16, 32] }
+    ScreenProfile:
+      type: object
+      description: >
+        Ce qu'une session sur un compte RDP peut utiliser pour son écran (ADR-0132). Chaque ensemble
+        est non vide, sans doublon, et son défaut en fait partie.
+      required: [channels, defaultChannel, colorDepths, defaultColorDepth]
+      properties:
+        channels:
+          type: array
+          minItems: 1
+          maxItems: 2
+          uniqueItems: true
+          items: { type: string, enum: [graphics, bitmap] }
+          description: "`graphics` : le pipeline graphique (ADR-0101) ; `bitmap` : les mises à jour bitmap de l'ancien protocole."
+        defaultChannel: { type: string, enum: [graphics, bitmap] }
+        colorDepths:
+          type: array
+          minItems: 1
+          maxItems: 2
+          uniqueItems: true
+          items: { type: integer, enum: [16, 32] }
+          description: Profondeurs demandées à la cible ; une stratégie de la cible peut les plafonner.
+        defaultColorDepth: { type: integer, enum: [16, 32] }
+      example: { channels: [graphics, bitmap], defaultChannel: graphics, colorDepths: [16, 32], defaultColorDepth: 32 }
+    KerberosSettings:
+      type: object
+      description: >
+        Le royaume et les KDC d'un compte RDP qui s'authentifie par Kerberos seul (ADR-0100).
+      required: [realm, kdcs]
+      properties:
+        realm: { type: string, maxLength: 253, description: "Le royaume ; rendu en majuscules (le nom DNS d'un domaine Active Directory)." }
+        kdcs:
+          type: array
+          minItems: 1
+          maxItems: 4
+          uniqueItems: true
+          items: { type: string, description: "Un nom d'hôte ou une adresse IP, avec ou sans port (88 par défaut) ; IPv6 entre crochets quand un port suit." }
+      example: { realm: CORP.EXAMPLE.COM, kdcs: ["dc1.corp.example.com:88", "dc2.corp.example.com:88"] }
+
     PrivilegedAccount:
       allOf:
         - $ref: "#/components/schemas/PrivilegedAccountInput"
@@ -1883,6 +4422,18 @@ components:
             approvalRequired:
               type: boolean
               description: Toute session ordinaire sur ce compte attend une seconde personne (ADR-0067).
+            screenProfile:
+              $ref: "#/components/schemas/ScreenProfile"
+              description: Compte RDP seulement (ADR-0132) ; absent, tout est permis, `graphics` et 32 bits par défaut.
+            browserSftpPolicy:
+              $ref: "#/components/schemas/BrowserSFTPPolicy"
+              description: Compte SSH seulement (ADR-0202) ; les deux directions sont désactivées par défaut.
+            sshTunnelPolicy:
+              $ref: "#/components/schemas/SSHTunnelPolicy"
+              description: Compte SSH seulement (ADR-0204) ; destinations TCP exactes, liste vide par défaut.
+            kerberos:
+              $ref: "#/components/schemas/KerberosSettings"
+              description: Compte RDP seulement (ADR-0100) ; absent, NTLMv2. Posé, Kerberos seul, sans repli vers NTLM.
             lastRotatedAt: { type: string, format: date-time }
             rotationOwedSince: { type: string, format: date-time, description: "Une session s'est terminée et le compte doit une rotation (ADR-0044) ; absent : il ne doit rien. Le Vault la paie, et la réessaie tant qu'il n'y arrive pas." }
             rotationFailures: { type: integer, description: "Rotations planifiées échouées d'affilée (ADR-0041) ; absent à 0. Tous les ROTATION_ALERT_AFTER_FAILURES échecs, vault.rotation_overdue est écrit à l'audit." }
@@ -1895,11 +4446,12 @@ components:
 
     PolicyInput:
       type: object
-      required: [name, role, resourcePattern, effect]
+      required: [name, role, resourcePattern, actionPattern, effect]
       properties:
         name: { type: string }
         role: { type: string }
         resourcePattern: { type: string, example: "vault:account:prod-*" }
+        actionPattern: { type: string, example: "session:create", description: "ADR-0114 : obligatoire. Valeur exacte ou joker final ; * doit être explicitement demandé et justifié." }
         effect: { type: string, enum: [allow, deny] }
 
     Policy:
@@ -1928,13 +4480,27 @@ components:
             pu être enregistrée ; la commande n'a pas été exécutée). Ces deux
             événements portent `result = failure`.
 
+            Tunnels locaux SSH (ADR-0204) : `vault.ssh_tunnel_policy_set`
+            (changement de la liste de destinations, avec nombre et empreinte
+            SHA-256 de la politique), `session.tunnel_opened` (acteur, compte,
+            destination TCP et limite de débit), `session.tunnel_closed` (octets
+            dans chaque sens, durée et statut) et `session.tunnel_refused`
+            (motif du refus). Le contenu du tunnel n'est jamais présent dans
+            les événements. L'ouverture est fail-closed sur l'acquittement Audit ;
+            l'échec de l'événement de fermeture est journalisé localement.
+
             Break-glass (ADR-0009) : `session.breakglass_requested` (Broker :
             demande mise en attente, accordée ou refusée), `session.breakglass_approved`
             et `session.breakglass_rejected` (Broker, ADR-0011 : la décision de la
             seconde personne, émise **avant** d'agir ; `result = failure` pour un
             refus — soi-même, politique absente), `session.breakglass` (proxy : la
             dérogation a réellement servi — émis avant la récupération du
-            credential, et sa défaillance refuse la session) et, pour toute
+            credential, et sa défaillance refuse la session),
+            `session.breakglass_reviewed` (Broker, ADR-0193 : la revue d'une
+            troisième personne, émise **avant** d'être enregistrée ; conclusion et
+            note), `session.breakglass_review_overdue` (Broker, ADR-0193 §7 : une
+            revue toujours pas faite `BREAKGLASS_REVIEW_DUE_HOURS` après la fin,
+            action du système, une fois par session) et, pour toute
             session, `session.expire` (le proxy a coupé la session à
             l'échéance — une fin normale, `result = success`).
         resourceType: { type: string }

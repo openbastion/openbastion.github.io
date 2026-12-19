@@ -8,6 +8,26 @@ openbastion session connect <session-id>
 
 Cette commande ouvre votre connexion SSH normalement — vous retrouvez votre terminal habituel. Le mot de passe ou la clé du compte cible a été injecté automatiquement par OpenBastion ; vous n'avez rien à saisir pour ça.
 
+## Depuis le User Portal
+
+Le portail (`/portal/`, rubrique « Sessions ») liste vos sessions, les plus récentes d'abord, avec leur état et leur échéance.
+
+- **Se connecter** (sessions SSH actives) : le portail affiche la commande (`ssh -p <port> <hôte>`) et un ticket. Donnez ce ticket quand le mot de passe est demandé. Il ne sert qu'une fois, pour cette session, jusqu'à l'heure affichée ; le portail l'oublie à son échéance ou quand vous quittez la page. Le mot de passe du compte cible ne vous est jamais montré.
+- **Terminer** : le portail demande confirmation en nommant le compte. Si la réponse est « La session n'a pas été terminée : elle reste ouverte », réessayez dans un moment ; le portail ne réessaie pas tout seul.
+- **Ouvrir l'écran** (sessions RDP et VNC actives) : l'écran de la cible s'affiche dans la page. Cliquez dessus pour saisir ; Ctrl+Alt+Maj+Échap rend le clavier à la page. Tout ce qui s'y passe est enregistré, et le presse-papiers ne fonctionne que si le compte l'autorise. Quand l'écran se ferme, le portail dit pourquoi et ne le rouvre pas tout seul : « Rouvrir l'écran » le rouvre si la session est encore active. La saisie protégée d'un mot de passe dans l'écran n'est offerte que dans l'Admin UI.
+
+## Fichiers depuis le navigateur (explorateur SFTP, ADR-0202)
+
+Pour une session SSH active, le bouton **« Fichiers »** apparaît dans le User Portal uniquement si l'organisation a activé l'explorateur et si le compte cible vous autorise la direction concernée. Vous pouvez parcourir les répertoires, envoyer un fichier ou recevoir un fichier en pièce jointe. Les commandes disponibles dépendent des autorisations upload et download ; elles sont indépendantes.
+
+- Le transfert passe exclusivement par le sous-système SFTP du SSH Proxy, dans la session déjà ouverte. Le navigateur ne se connecte jamais directement à la cible.
+- Un fichier reçu est téléchargé par le navigateur (`application/octet-stream`) ; son contenu n'est jamais affiché dans la page. Les fichiers ne sont pas conservés par la Gateway.
+- La suppression, le renommage, la création de répertoires et le changement de permissions ne sont pas proposés.
+- Limites actuelles : 100 Mio par fichier, 1 000 entrées par répertoire, 4 handles ouverts au total, 16 lectures en attente au maximum, 15 minutes par transfert, 30 minutes par rattachement et 256 octets par chemin. Le débit est limité à 1 Mio/s par direction par défaut. Ces limites sont appliquées par le proxy, pas seulement par l'interface. Un transfert peut être interrompu à l'expiration de la session ou si l'audit n'est pas disponible.
+- Chaque transfert laisse une trace signée avec le chemin, le sens, la taille et son résultat. Le SHA-256 intégral n'est publié que pour un transfert complet ; un échec ou une interruption est explicitement marqué et ne reçoit pas un hash présenté comme celui du fichier entier. Le contenu n'est pas enregistré.
+
+Si le bouton n'apparaît pas, le compte ou le déploiement n'autorise pas encore cette fonction : contactez l'administrateur plutôt que d'essayer un accès direct à la cible.
+
 ## Pendant la session
 
 - Chaque commande que vous tapez est enregistrée avec son horodatage.

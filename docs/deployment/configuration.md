@@ -1,5 +1,36 @@
 # Configuration de la Gateway
 
+## Snippets SSH personnels (ADR-0203)
+
+Les snippets sont stockés côté serveur dans la base dédiée api_gateway ; le navigateur ne les conserve pas. La Gateway dérive toujours le propriétaire du jeton vérifié. Le quota est de 50 snippets par utilisateur, le titre est limité à 80 octets UTF-8 et le texte à 4096 octets UTF-8, sans caractère de contrôle ni retour à la ligne. Le texte peut contenir un secret : l'interface avertit l'utilisateur et ce mécanisme ne remplace jamais le Vault.
+
+| Variable Gateway | Rôle |
+|---|---|
+| DATABASE_URL | Connexion TLS vérifiée à la base api_gateway ; absente, les routes snippets répondent 503 et aucun stockage local de repli n'est utilisé. |
+| DB_POOL_MAX_OPEN_CONNS | Plafond du pool PostgreSQL ; défaut 10. |
+| DB_POOL_MAX_IDLE_CONNS | Plafond de connexions inactives ; défaut 10. Si le plafond ouvert est abaissé, régler aussi cette variable à une valeur inférieure ou égale. |
+
+Docker Compose configure cette base et son rôle dédié. AUDIT_URL doit désigner l'Audit Service mTLS : les écritures de snippets ne sont effectuées qu'après acceptation durable de leur événement d'audit ; si l'audit est indisponible, la mutation échoue fermée avec 503. Les événements contiennent l'identité vérifiée, l'action et l'identifiant du snippet, jamais son titre ni son texte. Pour une installation créée avant ADR-0203, ajouter d'abord PG_PASSWORD_API_GATEWAY avec deploy/docker-compose/init-api-gateway.sh (voir upgrades.md). La Gateway applique sa migration 001_snippets.sql au démarrage.
+
+## Explorateur SFTP navigateur (ADR-0202)
+
+La fonction est désactivée par défaut. Elle exige le terminal SSH navigateur et trois réglages cohérents :
+
+| Service / build | Variable | Défaut | Rôle |
+|---|---|---:|---|
+| Gateway | `WEB_SSH_TERMINAL_ENABLED` | `false` | installe le rattachement SSH navigateur et son registre partagé Redis ; prérequis obligatoire |
+| Gateway | `WEB_SSH_SFTP_ENABLED` | `false` | active la route SFTP navigateur ; exige `WEB_SSH_TERMINAL_ENABLED=true` |
+| SSH Proxy | `SSH_WEB_SFTP_ENABLED` | `false` | active le sous-système SFTP privé du proxy |
+| SSH Proxy | `SSH_WEB_SFTP_MAX_BYTES_PER_SECOND` | `1048576` | débit maximal par direction, borné côté proxy |
+| Build User Portal | `VITE_OPENBASTION_WEB_TERMINAL` | `false` | inclut le terminal web dans le build |
+| Build User Portal | `VITE_OPENBASTION_WEB_SFTP` | `false` | inclut l'explorateur SFTP dans le build |
+
+Le terminal web et SFTP sont deux opt-in distincts. Pour rendre l'explorateur visible et utilisable, activez les deux flags Gateway, le flag SSH Proxy et les deux flags de build, puis reconstruisez et redéployez le User Portal. La politique de compte SSH reste obligatoire : `uploadEnabled` et `downloadEnabled` sont indépendants et faux par défaut. Un bouton visible dans le portail ne remplace jamais l'autorisation vérifiée par le Vault et le SSH Proxy.
+
+Les limites initiales sont de 100 Mio par fichier, 1 000 entrées par répertoire, 4 handles, 15 minutes par transfert, 30 minutes par rattachement et 256 octets par chemin (limite des détails d'audit). Les transferts passent exclusivement par le SSH Proxy ; l'intention et le résultat sont acquittés par l'Audit Service. Si l'audit n'est pas disponible, l'ouverture est refusée ou le canal est fermé. Le contenu n'est pas conservé ; le SHA-256 intégral n'est publié que pour un transfert complet.
+
+Pour Docker Compose, voir [`../../deploy/docker-compose/README.md`](https://github.com/openbastion/openbastion/blob/main/deploy/docker-compose/index.md) (initialisation Redis et exemple de configuration).
+
 ## Limitation de débit du Gateway (ADR-0014, ADR-0016, ADR-0067)
 
 Le Gateway applique cinq limites, de natures différentes. **Aucune n'a de valeur « illimité ».**
@@ -71,6 +102,8 @@ Les limites **par adresse** (login et requêtes authentifiées) ont besoin de l'
 | Service | Variable | Rôle |
 |---|---|---|
 | SSH Proxy | `SSH_PUBLIC_ENDPOINT` | L'adresse (`hôte:port`) où les opérateurs joignent **cette** instance ; elle est rendue avec chaque ticket. Absente : `127.0.0.1:SSH_PORT`. Illisible, ou port hors de 1 à 65535 : le proxy refuse de démarrer. |
+| SSH Proxy | `SSH_WEB_TERMINAL_MAX_BYTES_PER_SECOND` | Débit de chaque rattachement SSH depuis le navigateur, par sens (ADR-0201). Absente : 1048576 octets/s (1 Mio/s). Sinon, entier de 65536 à 10737418240 ; `0` et toute valeur invalide **arrêtent le proxy**. Chaque rattachement a ses propres budgets et la limite est inscrite dans son enregistrement avant l’ouverture du shell. |
+| SSH Proxy | `SSH_SESSION_MAX_BYTES_PER_SECOND` | Le débit maximal de chaque session, dans chaque sens, en octets par seconde, pour tous les modes (shell, SFTP, scp, rsync) (ADR-0172). Absente ou `0` : aucune limite. Sinon, un entier de 65536 (64 Kio/s) à 10737418240 (10 Gio/s) ; toute autre valeur **arrête le proxy**. La limite est écrite dans l'enregistrement de chaque session, à son ouverture. |
 | Session Broker | `SSH_PROXY_URLS` | Les URL de contrôle de toutes les instances (`https://ssh-proxy-0:8085,https://ssh-proxy-1:8085`), chacune adressée directement, 1 à 16, sans doublon. Remplace `SSH_PROXY_URL` (une instance) ; les deux ensemble : le Broker refuse de démarrer. |
 
 Un ticket ne vaut que sur l'instance qui l'a émis : **ne mettez pas d'équilibreur TCP devant les ports SSH**, donnez à chaque instance son adresse. Le Broker répartit les tickets à tour de rôle et passe une instance qui ne répond pas. Une terminaison doit être confirmée par **toutes** les instances : une seule injoignable, et `DELETE /sessions/{id}` répond `503` sans rien terminer. Une instance définitivement arrêtée se retire de `SSH_PROXY_URLS`, Broker redémarré : c'est à vous de savoir qu'elle est arrêtée, le Broker ne peut pas le distinguer d'une coupure réseau.
@@ -78,6 +111,22 @@ Un ticket ne vaut que sur l'instance qui l'a émis : **ne mettez pas d'équilibr
 ## Clés de sécurité WebAuthn (ADR-0065)
 
 `WEBAUTHN_RP_ID` et `WEBAUTHN_ORIGINS` vont ensemble ; `MFA_PHISHING_RESISTANT_ROLES` les exige. Détail : [`../administration/second-factor.md`](../administration/second-factor.md).
+
+## Connexion par passkey (ADR-0176)
+
+`WEBAUTHN_PASSKEY_LOGIN=on` permet à une passkey — un identifiant WebAuthn découvrable, enrôlé avec la vérification de l'utilisateur exigée — de connecter sans mot de passe, rôles stricts compris. **Désactivé par défaut** (vide ou `off`) ; toute autre valeur, ou `on` sans `WEBAUTHN_RP_ID` et `WEBAUTHN_ORIGINS`, empêche le service de démarrer. La migration `015_passkeys.sql` ajoute le genre et les drapeaux de sauvegarde des clés, et la table des défis. Détail : [`../administration/second-factor.md`](../administration/second-factor.md).
+
+## Codes de récupération (ADR-0177)
+
+`MFA_RECOVERY_CODES=on` permet à un titulaire de générer dix codes à usage unique, chacun valable pour une connexion à la place de son second facteur. **Désactivé par défaut** (vide ou `off`) ; toute autre valeur, ou `on` sans second facteur configuré (`MFA_REQUIRED_ROLES` et `MFA_SECRET_KEY_HEX`), empêche le service de démarrer. La clé des empreintes dérive de `MFA_SECRET_KEY_HEX` : pas de secret de plus. Jamais pour un rôle de `MFA_PHISHING_RESISTANT_ROLES`. Détail : [`../administration/second-factor.md`](../administration/second-factor.md).
+
+`MFA_TRUST_DEVICE_DAYS` (Authentication Service) autorise un titulaire à faire confiance à son profil de navigateur après une preuve TOTP ou WebAuthn : `0` désactive la fonction (défaut), `1` à `30` fixe la durée en jours. Toute autre valeur, ou une valeur positive sans MFA natif configuré, empêche le service de démarrer. La dispense ne s'applique jamais à un rôle de `MFA_PHISHING_RESISTANT_ROLES` ni à OIDC ; le mot de passe reste requis. Le cookie est HttpOnly, SameSite Strict et Secure en HTTPS. Détail : [`../administration/second-factor.md`](../administration/second-factor.md).
+
+`MFA_PUSH_APPROVAL=on` (Authentication Service) ajoute le facteur d'approbation depuis une session déjà ouverte, avec recopie d'un nombre à deux chiffres. **Désactivé par défaut** (`off`) ; exige `MFA_REQUIRED_ROLES` et le MFA natif configuré ; les rôles stricts n'y ont jamais accès. Une demande dure deux minutes, trois demandes au plus par défi, une seule en attente par compte ; la page de connexion interroge le résultat au plus une fois par seconde. L'Admin UI et le User Portal recherchent les demandes toutes les dix secondes. Détail : [`../administration/second-factor.md`](../administration/second-factor.md).
+
+## Verrou d'un identifiant de connexion (ADR-0181)
+
+L'Authentication Service verrouille un identifiant après `LOGIN_LOCKOUT_THRESHOLD` échecs (défaut **10**, de 3 à 100 ; `0` le désactive) dans `LOGIN_LOCKOUT_WINDOW` (défaut **15m**), pendant `LOGIN_LOCKOUT_DURATION` (défaut **15m**, au plus 24 h). Il est **actif par défaut**, que l'identifiant porte un compte ou non. Une valeur hors bornes empêche le service de démarrer. La clé de l'empreinte des identifiants dérive de `TOKEN_SIGNING_KEY_HEX` : il n'y a pas de secret de plus à déployer. Détail et levée du verrou : [`../administration/login-lockout.md`](../administration/login-lockout.md).
 
 ## Second facteur TOTP (ADR-0062)
 
@@ -99,10 +148,27 @@ Une entrée `oidc` de `IDENTITY_PROVIDERS_FILE` de profil `entra` (`"profile": "
 
 L'Authentication Service retient l'émetteur de chaque fournisseur OIDC (table `identity_provider_bindings`), et refuse de démarrer si un fournisseur est configuré avec un autre. `OIDC_PREVIOUS_ISSUER` (avec les variables `OIDC_*`) et le champ `previous_issuer` d'une entrée de `IDENTITY_PROVIDERS_FILE` déclarent un changement : l'ancien émetteur, exactement. Le changement est écrit à l'audit avant d'être retenu, et demande donc que l'Audit Service réponde à ce démarrage. `OIDC_PREVIOUS_ISSUER` sans OIDC, ou avec `IDENTITY_PROVIDERS_FILE` : refus de démarrer. Voir [`identity-providers.md`](../administration/identity-providers.md#chaque-fournisseur-oidc-garde-son-émetteur-adr-0078).
 
+## Les domaines d'un fournisseur OIDC (ADR-0180)
+
+`OIDC_DOMAINS` (avec les variables `OIDC_*`, liste séparée par des virgules) et le champ `domains` d'une entrée `oidc` de `IDENTITY_PROVIDERS_FILE` déclarent les domaines dont l'identifiant est orienté vers ce fournisseur : la page de connexion envoie `alice@example.com` chez le fournisseur de `example.com`. Chaque domaine en minuscules ASCII (Punycode pour un nom internationalisé), au moins deux étiquettes, sans joker ni point final ; 32 au plus par fournisseur ; un domaine déclaré deux fois, une syntaxe invalide, `OIDC_DOMAINS` sans OIDC ou avec `IDENTITY_PROVIDERS_FILE` : refus de démarrer. Sans domaine déclaré, rien ne change. Voir [`identity-providers.md`](../administration/identity-providers.md#orienter-un-identifiant-par-son-domaine-adr-0180).
+
 ## Recherche dans les enregistrements (ADR-0080)
 
 `SEARCH_AUDIT_KEY_FILE` (Command Recorder, facultatif) : un fichier `0600` qui contient 32 octets en hexadécimal (`openssl rand -hex 32`). Il active `GET /recordings/search` et sert à l'empreinte du texte cherché écrite à l'audit. Absent : la recherche répond `404`. Un fichier lisible par d'autres, ou qui ne contient pas 32 octets en hexadécimal : refus de démarrer. Voir [`audit-and-compliance.md`](../administration/audit-and-compliance.md#chercher-dans-les-commandes-enregistrées-adr-0080).
 
+## Intégrité des métadonnées de session (ADR-0116)
+
+`SESSION_METADATA_HMAC_KEY_FILE` (Session Broker, **obligatoire avec `DATABASE_URL`**) : un fichier `0600` qui contient 32 octets en hexadécimal (`openssl rand -hex 32`). Le Broker signe chaque ligne `sessions` (HMAC-SHA-256) sous cette clé, que PostgreSQL ne détient jamais ; une ligne dont le MAC ne se vérifie pas n'est jamais utilisée. `SESSION_METADATA_HMAC_KEY_ID` nomme la clé (`k1` par défaut), écrit avec chaque ligne. **Rotation** : mettre la nouvelle clé dans `SESSION_METADATA_HMAC_KEY_FILE` (avec un nouvel `SESSION_METADATA_HMAC_KEY_ID`) et l'ancienne dans `SESSION_METADATA_HMAC_PREVIOUS_KEY_FILE` et `SESSION_METADATA_HMAC_PREVIOUS_KEY_ID`. Le Broker re-signe alors, par lots de 200 chaque minute, toutes les lignes encore sous l'ancienne, après les avoir vérifiées sous elle et comparées à leur tête dans l'Audit Service : une ligne altérée ou revenue en arrière n'est jamais re-signée, elle reste refusée et le journal la nomme. Quand le journal dit « every session row is signed under the current key », l'ancienne clé peut être retirée. Au démarrage, le journal dit combien de lignes sont signées sous une clé que le processus ne détient pas (elles sont refusées). Absent, lisible par d'autres, ou qui ne contient pas 32 octets en hexadécimal : refus de démarrer. En Compose, le job `pki` la tire une seule fois dans `/pki/session-broker/session-metadata.key` et ne la régénère jamais : **une clé perdue rend toutes les sessions illisibles**. Voir [`upgrades.md`](upgrades.md) pour la fenêtre de maintenance qu'exige cette mise à jour.
+
 ## Clés de chiffrement : Transit (ADR-0049)
 
 Le Password Vault et le Command Recorder peuvent faire garder leur clé maîtresse par le moteur Transit d'OpenBao (ou de HashiCorp Vault) plutôt que par `KMS_KEY_HEX` : `TRANSIT_ADDR`, `TRANSIT_KEY`, et soit `TRANSIT_TOKEN_FILE` (fichier `0600`), soit AppRole — `TRANSIT_ROLE_ID_FILE` et `TRANSIT_SECRET_ID_FILE` (fichiers `0600`, `TRANSIT_APPROLE_MOUNT` en option, ADR-0058) —, et en option `TRANSIT_MOUNT` et `TRANSIT_CA_FILE`. La mise en place, la politique minimale du jeton, la migration depuis la clé locale et le comportement en panne sont décrits dans [`../security/key-management.md`](../security/key-management.md).
+
+
+## Pools PostgreSQL (ADR-0135)
+
+Chaque service PostgreSQL accepte `DB_POOL_MAX_OPEN_CONNS` (défaut 10, bornes 1–1 000) et `DB_POOL_MAX_IDLE_CONNS` (défaut `min(max_open, 10)`, bornes 0–max_open). Les valeurs sont des entiers décimaux stricts ; une variable présente mais vide ou mal formée fait échouer le démarrage. Les réglages sont propres à chaque service.
+
+Dans Docker Compose, utilisez les variables hôte par service documentées dans [`postgresql-connection-budget.md`](../architecture/postgresql-connection-budget.md). Les valeurs par défaut restent 10/10. Si vous changez `max_open`, ajustez aussi `max_idle` pour qu'il ne le dépasse pas et mettez à jour `deploy/postgresql/capacity.yaml` avec le plafond d'instances réel. Avant déploiement, exécutez `make db-pool-budget-check` ; le workflow CI Go exécute le même contrôle.
+
+Chaque service publie ses statistiques `database/sql` sur `GET /metrics`, uniquement via le listener interne protégé par mTLS. Ce endpoint n'est pas exposé par la Gateway. Voir le guide d'architecture pour les noms de métriques et les limites du contrôle statique.

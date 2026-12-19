@@ -21,6 +21,7 @@ Une page de cette documentation décrit ce que fait le code. Ce qui est prévu s
 | [`architecture/`](architecture/index.md) | Vue d'ensemble, principes et invariant, C4 (contexte, conteneurs, composants), déploiement, modèle de données |
 | [`adr/`](adr/index.md) | Les décisions d'architecture, un fichier par ADR (ADR-0001 à ADR-0072) |
 | [`api/`](api/index.md) | Conventions, spécification OpenAPI de l'API publique, contrats entre services |
+| [`ui/proposition-ui-ux/`](ui/proposition-ui-ux/index.md) | Proposition UI/UX validée : maquettes, spécifications par écran, ADR proposés |
 | [`security/`](security/index.md) | Modèle de menace, sécurité par domaine, limites connues |
 | [`development/`](development/index.md) | Prérequis, environnement local, arborescence, tests, contribution |
 | [`deployment/`](deployment/index.md) | Installation, configuration, mTLS interne, haute disponibilité, sauvegardes, reprise, mise à jour, dépannage |
@@ -113,3 +114,5 @@ Jusqu'au 31 octobre 2026, la documentation était une séquence de documents num
 | Guide Utilisateur (`OpenBastion_Guide_Utilisateur.md`) | 1. Ce que fait OpenBastion pour vous | [`user-guide/README.md`](user-guide/index.md) |
 | Guide Utilisateur (`OpenBastion_Guide_Utilisateur.md`) | 9. Bonnes pratiques | [`user-guide/README.md`](user-guide/index.md) |
 | doc 03 — ADR (`OpenBastion_03_ADR.md`) | §1 format, §2 index ; chaque ADR-NNNN | [`adr/README.md`](adr/index.md) ; `adr/NNNN-….md` |
+
+- [Contrats Workflow / Approval — ADR-0138](architecture/workflow-approval-contracts.md) — proposition contractuelle REST, mTLS, états, audit et PostgreSQL (non implémentée).

@@ -14,6 +14,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { githubSlug } from '../docs/.vitepress/github-slug.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const docsRoot = path.join(repoRoot, 'docs')
@@ -36,15 +37,20 @@ function routeOf(file) {
   return `/${route}`.replace(/\/$/, '') || '/'
 }
 
-/** Ancre produite par VitePress pour un titre (même règle que github-slugger). */
+/**
+ * Ancre produite sur le site pour un titre. La syntaxe Markdown est d'abord
+ * retirée comme le fait le rendu (balises HTML, liens réduits à leur texte,
+ * marqueurs d'emphase et de code), puis la règle commune au site est appliquée.
+ */
 function slugify(text) {
-  return text
-    .toLowerCase()
-    .replace(/<[^>]+>/g, '')
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/[`*_~]/g, '')
-    .replace(/[!'"#$%&()*+,./:;<=>?@[\\\]^`{|}~]/g, '')
-    .replace(/\s+/g, '-')
+  return githubSlug(
+    text
+      .replace(/<[^>]+>/g, '')
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/[`*~]/g, '')
+      // `_` d'emphase seulement : celui d'un identifiant (`INTERNAL_TLS`) reste.
+      .replace(/(^|[^\p{L}\p{N}])_+|_+(?=[^\p{L}\p{N}]|$)/gu, '$1'),
+  )
 }
 
 /** Ancres d'une page : titres HTML transformés par VitePress, doublons suffixés. */

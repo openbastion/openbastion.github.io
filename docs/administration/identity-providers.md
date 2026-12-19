@@ -6,7 +6,8 @@
 |---|---|
 | `OIDC_ISSUER` | L'émetteur, **exactement** tel que le fournisseur le dit dans `/.well-known/openid-configuration` ; `https` (ou `http` vers une adresse de boucle locale) |
 | `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | Le client déclaré chez le fournisseur ; **le secret n'est jamais journalisé** |
-| `OIDC_REDIRECT_URL` | L'URL de retour déclarée chez le fournisseur : la page qui reçoit `code` et `state` et les renvoie à `POST /auth/oidc/callback` |
+| `OIDC_REDIRECT_URL` | L'URL de retour déclarée chez le fournisseur : la page qui reçoit `code` et `state` et les renvoie à `POST /auth/oidc/callback` ; celle de l'Admin UI, `https://<gateway>/ui/oidc/callback` |
+| `OIDC_PORTAL_REDIRECT_URL` | Facultative (ADR-0169) : l'URL de retour du User Portal, `https://<gateway>/portal/oidc/callback`, à déclarer chez le fournisseur **à côté** de la première. Absente, le fournisseur n'est offert que dans l'Admin UI. Hors de l'ensemble « tout ou rien » ; validée comme `OIDC_REDIRECT_URL`. Renseignée sans les autres variables : refus de démarrer |
 | `OIDC_ROLE_MAP_FILE` | La table des groupes vers les rôles, JSON : `{"bastion-admins": ["platform-admin", "vault-admin"], "dbas": ["dba"]}` |
 | `OIDC_GROUPS_CLAIM` | Le claim des groupes (`groups` par défaut) |
 
@@ -63,6 +64,7 @@ Les variables ci-dessus déclarent **un** émetteur OIDC et **un** annuaire. Pou
   "oidc": [
     {"id": "corp", "label": "Compte Corp", "issuer": "https://login.corp.example", "client_id": "openbastion",
      "client_secret_file": "/run/secrets/corp-oidc-secret", "redirect_url": "https://bastion.example/ui/oidc/callback",
+     "portal_redirect_url": "https://bastion.example/portal/oidc/callback",
      "role_map_file": "/etc/openbastion/corp-roles.json", "groups_claim": "groups", "adopt_legacy_accounts": true}
   ],
   "directories": [
@@ -80,9 +82,23 @@ Les variables ci-dessus déclarent **un** émetteur OIDC et **un** annuaire. Pou
 - **Les comptes** s'appellent `oidc:<id>:<sub>` et `ldap:<id>:<identifiant stable>` : le même `sub` chez deux émetteurs donne deux comptes. Les rôles viennent de la table de **ce** fournisseur seulement.
 - **Les comptes existants** (créés par les variables) s'appellent `oidc:<sub>` et `ldap:<identifiant>`. En passant au fichier, **une entrée de chaque type au plus** peut les reprendre avec `"adopt_legacy_accounts": true`. Sans cette déclaration, ils ne peuvent plus se connecter, et le démarrage le dit (« made before ADR-0076 belong to no entry »). Ne reprenez les comptes qu'avec l'entrée **du même fournisseur** qu'avant.
 - **Le fichier tout entier, ou rien** : une entrée invalide, un identifiant en double, deux entrées avec le même émetteur (ou le même annuaire et la même base), plus de 16 fournisseurs, une table illisible, un secret lisible par d'autres, un émetteur OIDC injoignable — **refus de démarrer**, sans aucun secret dans le message. Le fichier ne contient pas de secret, mais **il ne doit être modifiable que par son propriétaire** (`0644` au plus) : qui peut l'écrire peut déclarer un fournisseur qui donne `platform-admin`. Un annuaire injoignable, lui, n'arrête pas le service : ses connexions répondent `503`.
-- **L'utilisateur choisit** : `POST /auth/oidc/start` prend `{"provider": "<id>"}` et `POST /auth/ldap/login` prend `"directory": "<id>"`, obligatoires dès qu'il y en a plusieurs (`400` sinon). OpenBastion n'essaie **jamais** les annuaires l'un après l'autre : le mot de passe d'un utilisateur ne part que vers l'annuaire qu'il a choisi. `GET /auth/oidc` et `GET /auth/ldap` donnent la liste `[{id, label}]` à l'écran de connexion, rien d'autre.
+- **L'utilisateur choisit** : `POST /auth/oidc/start` prend `{"provider": "<id>"}` et `POST /auth/ldap/login` prend `"directory": "<id>"`, obligatoires dès qu'il y en a plusieurs (`400` sinon). OpenBastion n'essaie **jamais** les annuaires l'un après l'autre : le mot de passe d'un utilisateur ne part que vers l'annuaire qu'il a choisi. `GET /auth/oidc` et `GET /auth/ldap` donnent la liste `[{id, label}]` à l'écran de connexion (et, pour un fournisseur OIDC, ses `applications`), rien d'autre.
 - **Le retour OIDC s'échange chez le fournisseur où la connexion a commencé**, jamais ailleurs : un code d'un autre fournisseur est refusé (`401`). Déclarez chez chaque fournisseur l'URL de retour de son entrée.
+- **Le User Portal (ADR-0169)** : une entrée qui porte `portal_redirect_url` (facultatif) est offerte aussi dans le portail. Déclarez cette seconde URL chez le fournisseur. La tentative retient son application ; son code s'échange avec l'URL de retour de cette application, et la page de l'autre application ne la termine pas (`401`, la tentative est consommée). `GET /auth/oidc` donne, pour chaque fournisseur, `applications` : `["admin-ui"]`, ou `["admin-ui", "user-portal"]`. `POST /auth/oidc/start` prend `"application": "user-portal"` ; un fournisseur sans URL du portail répond `404`. Le journal `auth.login` d'une connexion fédérée nomme l'application.
+- **Les refus sont écrits à l'audit (ADR-0186)** : chaque retour refusé donne `auth.login_refused`, au mieux et dans le budget des refus, avec `reason` (`malformed_callback`, `unknown_attempt`, `expired_attempt`, `wrong_application`, `provider_removed`, `exchange_refused`, `id_token_refused`, `no_role`). Le nom de la ressource est `oidc` tant que la tentative est inconnue, `oidc:<fournisseur>` ensuite, et le nom du compte pour une identité sans rôle. Ni code, ni `state`, ni jeton, ni réponse du fournisseur n'y figurent. Une rafale de retours forgés s'écrit sous `oidc` et partage un seul budget.
 - **Second facteur** : le code d'enrôlement d'un compte d'annuaire du fichier se donne pour son annuaire, `openbastion-cli mfa enrollment-code -authn … -directory alice -directory-id corp-ad` ([`second-factor.md`](second-factor.md)).
+
+## Orienter un identifiant par son domaine (ADR-0180)
+
+Un fournisseur OIDC peut déclarer des domaines : la page de connexion (Admin UI et portail) envoie alors l'identifiant saisi chez lui, sans bouton à choisir. Avec le fichier, `"domains": ["example.com", "example.org"]` sur l'entrée `oidc` ; avec les variables, `OIDC_DOMAINS=example.com,example.org`.
+
+- **La correspondance est exacte** : le domaine de `alice@Example.COM` (après le dernier `@`, mis en minuscules ASCII) doit être un domaine déclaré. `sub.example.com` n'est pas `example.com` : déclarez chaque domaine. Un domaine internationalisé se déclare et se tape en Punycode (`xn--…`).
+- **Refus de démarrer** : un domaine en majuscules, avec un joker (`*.`), d'une seule étiquette ou avec un point final ; plus de 32 domaines pour un fournisseur ; un domaine déclaré deux fois, par un ou deux fournisseurs ; `OIDC_DOMAINS` sans OIDC.
+- **Le portail** : un fournisseur sans `portal_redirect_url` n'est pas proposé au portail ; l'identifiant y va au mot de passe.
+- **Une indication, pas une obligation.** Le fournisseur reçoit l'identifiant en `login_hint` pour préremplir sa page ; le compte connecté reste celui que le fournisseur garantit (son émetteur et son `sub`), jamais le nom tapé. Un compte local ou d'annuaire qui porte ce nom se connecte toujours par mot de passe par l'API ; la page, elle, part chez le fournisseur dès que le domaine est déclaré. Si l'orientation échoue (service indisponible), la page demande le mot de passe.
+- **Aucune énumération** : la réponse ne dépend que de l'identifiant et de la configuration ; elle est la même qu'un compte existe ou non. Elle dit en revanche quels domaines ont un fournisseur ; pour le taire, ne déclarez aucun domaine.
+- **Erreur à éviter** : un domaine de messagerie public (`gmail.com`) enverrait tous ses utilisateurs chez ce fournisseur. Le démarrage ne peut pas le reconnaître.
+- Rien n'est écrit : ni à l'audit, ni dans le journal (l'identifiant saisi peut être un mot de passe tapé dans le mauvais champ).
 
 ## Chaque fournisseur OIDC garde son émetteur (ADR-0078)
 
