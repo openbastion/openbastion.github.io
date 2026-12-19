@@ -17,7 +17,7 @@
    - Remmina : fichier `.remmina` pour les protocoles et versions testés, via le proxy correspondant ;
    - VNC : profil Remmina ou lancement par le Desktop Client, uniquement selon le chemin proxy effectivement validé ;
    - OpenBastion : conteneur déclaratif versionné `.obconn`, sans capacité d'accès ni exécution par défaut.
-   
+
    Un profil ne contient jamais de mot de passe, clé privée, credential cible, jeton, ticket, cookie, grant MFA ou secret réutilisable. Il ne contient aucune adresse de cible ni endpoint arbitraire : l'endpoint provient de la configuration serveur. Le téléchargement d'un profil ne crée pas de session et ne vaut pas autorisation de connexion. Chaque lancement repasse par les parcours d'autorisation existants et par le Session Broker, qui émet un ticket à usage unique au moment du lancement. Pour RDP, aucun ticket ni identifiant n'est placé dans `password 51:` ou dans un champ d'identifiants mémorisés ; le lancement natif reste masqué tant que l'échange de ticket de bout en bout n'est pas testé. Les règles détaillées, les formats, les limites d'interopérabilité et l'audit sont définis par ADR-0213.
 6. Refusé : connexion en un clic qui contourne la justification, l'approbation, la durée de session ou le Session Broker ; connexion directe à la cible ; stockage d'un secret ou d'un ticket dans un profil, une URL, le stockage navigateur, les arguments de processus ou l'environnement.
 

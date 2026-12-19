@@ -48,7 +48,7 @@ Constat en relisant cette lecture : elle ne comparait pas les ancres couvertes p
 - (+) **Mutations : 11 sur 11 tuées** sur `archive_verify.go`. Quatre survivaient d'abord :
   - trois ont fait écrire des tests (ancre suivante, ordre des mois, version précédente) ;
   - la quatrième a montré qu'un contrôle était redondant avec `startOfChain` : je l'ai retiré.
-  
+
   Sur la sous-commande, deux mutations sont tuées : le fichier d'ancres ouvert en écriture (il était créé), et la clé non exigée.
 - (+) Mesuré sur le vrai binaire, avec des archives et un fichier d'ancres en lecture seule :
   - `verified` pour les deux archives, sortie 0 ;

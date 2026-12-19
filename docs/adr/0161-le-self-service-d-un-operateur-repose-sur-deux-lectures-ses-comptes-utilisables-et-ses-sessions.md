@@ -162,7 +162,7 @@
   - erreur d'autorisation avalée ;
   - filtre sur le demandeur retiré ;
   - vérification de la signature des lignes retirée dans le magasin PostgreSQL.
-  
+
   Une cinquième, l'ajout du rôle `vault-admin` par la Gateway, a survécu. Elle était équivalente : ce rôle n'a aucune politique `session:create`. Le cas « rôles pris du client » est tué au niveau unitaire (incrément 2).
 
 **Après l'ADR — consommation par l'Admin UI (4 décembre 2026)**

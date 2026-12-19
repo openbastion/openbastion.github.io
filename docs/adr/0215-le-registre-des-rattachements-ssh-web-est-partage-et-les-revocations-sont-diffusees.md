@@ -58,6 +58,6 @@ L'adaptateur initial utilise des scripts Lua pour rendre atomiques la création 
 - **PostgreSQL comme registre temps réel** : rejeté pour ce flux long-vivant à haute fréquence ; cela ajouterait une charge transactionnelle et un couplage aux pools SQL de la Gateway pour des baux éphémères.
 - **Stocker les tickets Broker en clair dans Redis** : rejeté, car les opérateurs ou sauvegardes Redis ne doivent pas obtenir un ticket réutilisable permettant d'ouvrir une session proxy.
 
-#### ACL Redis minimale pour le Gateway
+## ACL Redis minimale pour le Gateway
 
 L'utilisateur ACL dédié au Gateway doit être limité au namespace et au canal de révocation configurés. Pour un namespace `openbastion:gateway:ssh-terminal:v1`, les permissions fonctionnelles nécessaires sont `PING`, `TIME`, `GET`, `SET`, `HGET`, `HSET`, `HDEL`, `DEL`, `EXISTS`, `PEXPIRE`, `PTTL`, `INCR`, `ZADD`, `ZCARD`, `ZREM`, `ZSCORE`, `ZRANGEBYSCORE`, `ZREMRANGEBYSCORE`, `SADD`, `SMEMBERS`, `SREM`, `EVAL`, `EVALSHA`, `PUBLISH`, `SUBSCRIBE`, `HELLO` et `CLIENT SETINFO` (négociation du client go-redis). Les motifs de clés doivent être limités à `~openbastion:gateway:ssh-terminal:v1:*` et le motif de canal à `&openbastion:gateway:ssh-terminal:v1:revocations`. Les commandes d'administration Redis, `KEYS`, `FLUSHDB`, `CONFIG`, `MONITOR` et les autres canaux ne sont pas nécessaires au service.

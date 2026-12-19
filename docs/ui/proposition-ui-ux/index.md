@@ -5,8 +5,8 @@
 ## Contenu
 
 - [proposition.md](proposition.md) : le document validé (synthèse, décisions D1 à D5, principes, lots, critères d'acceptation, écarts constatés après validation).
-- [ecrans/](ecrans) : une spécification par écran (fonctionnalités, comportements, états, erreurs, permissions, contrats).
-- [images/](images) : les maquettes. Leurs noms, mesures et contenus sont des données d'illustration.
+- [ecrans/](https://github.com/openbastion/openbastion/tree/main/docs/ui/proposition-ui-ux/ecrans) : une spécification par écran (fonctionnalités, comportements, états, erreurs, permissions, contrats).
+- [images/](https://github.com/openbastion/openbastion/tree/main/docs/ui/proposition-ui-ux/images) : les maquettes. Leurs noms, mesures et contenus sont des données d'illustration.
 
 ## Statuts
 

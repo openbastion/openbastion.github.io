@@ -85,7 +85,7 @@ Invariants touchés : un secret n'est jamais en clair hors de son enveloppe ; en
   - magasins : le contrat (jokers neutralisés, sans casse, ticket, demandeur, filtres, ordre, égalités, curseur, limite), en mémoire et sous PostgreSQL ; la mutation « échappement retiré » est tuée sous PostgreSQL ;
   - processus réels (`test/integration/session_search_flow_test.go`, de vraies sessions créées par la Gateway) : 5 sous-tests verts, et la mutation « autorisation retirée » y est tuée.
 
-### Incrément 3 — l'Admin UI (22 novembre 2026)
+## Incrément 3 — l'Admin UI (22 novembre 2026)
 
 - **Fait** :
   - `Sessions > Historique` appelle la route publique `/sessions/search` ; fenêtre obligatoire de 31 jours maximum, texte facultatif d'au moins 3 caractères, filtres statut/protocole et pagination par curseur opaque ;
